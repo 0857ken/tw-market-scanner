@@ -1,6 +1,7 @@
 """Manual private SHADOW replay using approved local R3.6 and evidence files."""
 import argparse
 import csv
+from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from fcntl import LOCK_EX, flock
 from html import escape
@@ -199,7 +200,75 @@ def _history(raw, cutoff):
     return records, provenance
 
 
-def _extend_history(rows, sources, cal, target):
+CHIP_FIELDS = {'margin': 'margin_100m', 'futures': 'foreign_futures_net_short'}
+
+
+def _historical_chip_revisions(rows, candidates, baseline_receipts, last_historical, deadline):
+    """Reconcile receipt-pinned updates over a copy of each baseline chip row."""
+    warm_days = {day for day in list(rows)[-WARMUP:] if day <= last_historical}
+    eligible = {}
+    for item in candidates:
+        if item.kind not in CHIP_FIELDS:
+            continue
+        item_days = {iso_date(item.scope)} if item.kind == 'margin' else item.rows.keys()
+        for day in warm_days.intersection(item_days):
+            eligible.setdefault((day, item.kind), []).append(item)
+
+    audit = []
+    for (day, kind), items in sorted(eligible.items()):
+        row = rows[day]
+        field = CHIP_FIELDS[kind]
+        baseline_value = row.get(field)
+        baseline_pin = row.get('sources', {}).get(kind)
+        baseline_meta = baseline_receipts.get(baseline_pin)
+        baseline_time = as_utc(baseline_meta['completed_at_utc']) if baseline_meta else None
+        quarantined = kind == 'margin' and row.get('margin_status') == 'QUARANTINED'
+        selected = None
+        decisions = []
+        for item in sorted(items, key=lambda x: (x.finished, x.receipt_sha256)):
+            proposed = item.rows.get(day)
+            if item.status != 'AVAILABLE' or proposed is None:
+                status = 'UNAVAILABLE'
+            elif quarantined:
+                status = 'REVIEW_REQUIRED_QUARANTINE'
+            elif baseline_pin and baseline_time is None:
+                status = 'REVIEW_REQUIRED_BASELINE_TIME'
+            elif baseline_time is not None and item.finished <= baseline_time:
+                status = 'BASELINE_OR_OLDER'
+            else:
+                selected = _single_entry(selected, item)
+                status = 'ELIGIBLE'
+            decisions.append((item, proposed, status))
+
+        if selected is not None and selected.rows[day] != baseline_value:
+            row = {**row, field: selected.rows[day],
+                   'sources': {**row.get('sources', {}), kind: selected.receipt_sha256}}
+            if kind == 'margin':
+                row['margin_status'] = 'AVAILABLE'
+            rows[day] = row
+
+        for item, proposed, status in decisions:
+            if status == 'ELIGIBLE':
+                if item is not selected:
+                    status = 'SUPERSEDED'
+                elif proposed == baseline_value:
+                    status = 'BASELINE_CONFIRMED'
+                else:
+                    status = 'ADOPTED_FILL' if baseline_value is None else 'ADOPTED_REVISION'
+            audit.append({
+                'date': day.isoformat(), 'kind': kind, 'status': status,
+                'baseline_value': baseline_value, 'baseline_receipt_sha256': baseline_pin,
+                'baseline_completed_at_utc': baseline_meta['completed_at_utc'] if baseline_meta else None,
+                'candidate_value': proposed, 'candidate_receipt_sha256': item.receipt_sha256,
+                'candidate_completed_at_utc': item.finished.isoformat(), 'candidate_status': item.status,
+                'active_value': row.get(field), 'active_receipt_sha256': row.get('sources', {}).get(kind),
+                'received_after_decision_cutoff': item.finished > deadline if deadline is not None else None,
+            })
+    return audit
+
+
+def _extend_history(rows, sources, cal, target, *, baseline_receipts=None, cutoff=None, deadline=None):
+    sources = [item for item in sources if cutoff is None or item.finished <= cutoff]
     last_historical = max(rows)
     versions = market_versions(sources)
     for (kind, date), item in versions.items():
@@ -228,6 +297,9 @@ def _extend_history(rows, sources, cal, target):
                      'foreign_futures_net_short': futures.rows.get(day) if futures else None,
                      'sources': {k: v.receipt_sha256 for k, v in refs.items() if v},
                      'margin_status': margin.status if margin else 'MISSING_SOURCE'}
+
+    return _historical_chip_revisions(rows, sources, baseline_receipts or {}, last_historical, deadline)
+
 
 def _signals(rules, rows):
     indicators = rules['indicators'](rows)
@@ -335,7 +407,8 @@ def build(root, spec, spec_pin, as_of, cutoff, deadline):
     next_day = next_session(cal, target)
     if deadline >= datetime.combine(next_day, time(9), tzinfo=TZ):
         raise ValueError('decision cutoff must precede next verified trading open')
-    _extend_history(rows, sources, cal, target)
+    historical_revisions = _extend_history(rows, sources, cal, target, baseline_receipts=provenance,
+                                           cutoff=cutoff, deadline=deadline)
     warm = list(rows.values())[-WARMUP:]
     if [day.isoformat() for day in days(iso_date(warm[0]['date']), target)
             if cal.get(day, {}).get('state') == 'SESSION'] != [row['date'] for row in warm]:
@@ -352,6 +425,7 @@ def build(root, spec, spec_pin, as_of, cutoff, deadline):
               'frozen_member_sha256': frozen_manifest['files_sha256']['tools/backtest.py'],
               'evidence_manifest_sha256': pin(spec_pin), 'calendar_sha256': digest(canonical(calendar_record)),
               'kd': kd, 'sessions': warm, 'observed_sources': source_manifest, 'unavailable_at_cutoff': late,
+              'historical_chip_revisions': historical_revisions,
               'independent_time': False, 'formal_samples': 0}
     snapshot = {'schema_version': 1, 'mode': MODE, 'study_id': STUDY_ID, 'date': as_of,
                 'as_of_utc': cutoff.isoformat(), 'decision_cutoff_utc': deadline.isoformat(),
@@ -368,6 +442,8 @@ def build(root, spec, spec_pin, as_of, cutoff, deadline):
                                     for key, field in {'prices': 'close', 'futures': 'foreign_futures_net_short',
                                                        'margin': 'margin_100m', 'cash': 'foreign_net_100m'}.items()},
                 'warmup_sha256': digest(canonical(warmup)), 'calendar_sha256': warmup['calendar_sha256'],
+                'historical_chip_revision_counts': dict(sorted(Counter(
+                    entry['status'] for entry in historical_revisions).items())),
                 'outcomes': [{'h': h, 'status': 'PENDING', 'percent': None} for h in HORIZONS]}
     return snapshot, warmup, calendar_record
 

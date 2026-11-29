@@ -28,12 +28,14 @@ def retry_plan(session, as_of_utc, sources):
                       key=lambda item: item.finished)
     available = any(item.status == 'AVAILABLE' for item in attempts)
     remaining = []
-    if now >= opened:
+    restricted = any(item.status == 'HTTP_307' for item in attempts)
+    window_expired = now >= opened
+    if restricted:
+        status = 'SOURCE_RESTRICTION_MANUAL_REVIEW'
+    elif window_expired:
         status = 'WINDOW_EXPIRED'
     elif available:
         status = 'AVAILABLE'
-    elif attempts and attempts[-1].status == 'HTTP_307':
-        status = 'SOURCE_RESTRICTION_MANUAL_REVIEW'
     elif len(attempts) >= MAX_CHECKS:
         status = 'ATTEMPT_LIMIT'
     else:
@@ -46,6 +48,7 @@ def retry_plan(session, as_of_utc, sources):
             'as_of_utc': now.isoformat(), 'next_open_taipei': opened.isoformat(),
             'timeout_seconds': TIMEOUT_SECONDS, 'maximum_total_checks': MAX_CHECKS,
             'recorded_attempts': [item.provenance() for item in attempts], 'proposed_taipei': remaining,
+            'window_expired': window_expired,
             'network_requests_made': 0, 'schedule_enabled': False, 'formal_eligible': False}
 
 

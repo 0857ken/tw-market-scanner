@@ -4,6 +4,8 @@ from decimal import Decimal
 from io import BytesIO
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -281,6 +283,82 @@ class ShadowTests(unittest.TestCase):
             self.assertTrue(revision['late_revision'])
 
 
+class HistoricalRevisionTests(unittest.TestCase):
+    day = date.fromisoformat(DATE)
+
+    def baseline(self, margin=None, futures=None, status='MISSING_SOURCE'):
+        row = {'date': DATE, 'margin_100m': margin, 'foreign_futures_net_short': futures,
+               'margin_status': status, 'sources': {'margin': PIN, 'futures': 'b' * 64}}
+        metadata = {pin: {'completed_at_utc': '2025-03-07T06:10:00Z'}
+                    for pin in row['sources'].values()}
+        return {self.day: row}, metadata
+
+    def tickets(self, **kwargs):
+        return [synthetic_source('margin', {self.day: 12}, scope=DATE, **kwargs),
+                synthetic_source('futures', {self.day: -7}, **kwargs)]
+
+    def reconcile(self, rows, metadata, sources, cutoff=AS_OF):
+        return _extend_history(rows, sources, {}, self.day, baseline_receipts=metadata,
+                               cutoff=as_utc(cutoff), deadline=as_utc(DEADLINE))
+
+    def test_historical_unknowns_are_filled_with_auditable_sources(self):
+        rows, metadata = self.baseline()
+        baseline = rows[self.day]
+        audit = self.reconcile(rows, metadata, self.tickets())
+        self.assertIsNone(baseline['margin_100m'])
+        self.assertIsNone(baseline['foreign_futures_net_short'])
+        self.assertEqual({e['status'] for e in audit}, {'ADOPTED_FILL'})
+        self.assertEqual((rows[self.day]['margin_100m'], rows[self.day]['foreign_futures_net_short']), (12, -7))
+        self.assertEqual(rows[self.day]['margin_status'], 'AVAILABLE')
+        for e in audit:
+            self.assertEqual(e['active_receipt_sha256'], e['candidate_receipt_sha256'])
+            self.assertEqual(baseline['sources'][e['kind']], e['baseline_receipt_sha256'])
+
+    def test_historical_values_take_newest_eligible_version_deterministically(self):
+        candidates = [*self.tickets(),
+                      synthetic_source('margin', {self.day: 15}, scope=DATE, finish=AS_OF)]
+        runs = []
+        for order in (candidates, candidates[::-1]):
+            rows, metadata = self.baseline(10, 5, 'AVAILABLE')
+            result = self.reconcile(rows, metadata, order)
+            runs.append((canonical(rows[self.day]), canonical(result)))
+            self.assertEqual(rows[self.day]['margin_100m'], 15)
+            self.assertEqual(rows[self.day]['foreign_futures_net_short'], -7)
+            self.assertEqual([a['status'] for a in result],
+                             ['ADOPTED_REVISION', 'SUPERSEDED', 'ADOPTED_REVISION'])
+        self.assertEqual(runs[0], runs[1])
+
+    def test_quarantine_and_unversioned_baseline_remain_explicit(self):
+        rows, metadata = self.baseline(status='QUARANTINED')
+        del metadata['b' * 64]
+        audit = self.reconcile(rows, metadata, self.tickets())
+        self.assertEqual([a['status'] for a in audit],
+                         ['REVIEW_REQUIRED_BASELINE_TIME', 'REVIEW_REQUIRED_QUARANTINE'])
+        self.assertTrue(all(a['active_receipt_sha256'] == a['baseline_receipt_sha256'] for a in audit))
+        self.assertIsNone(rows[self.day]['margin_100m'])
+        self.assertIsNone(rows[self.day]['foreign_futures_net_short'])
+
+    def test_late_history_does_not_enter_original_cutoff(self):
+        finish = '2025-03-07T10:01:00Z'
+        rows, metadata = self.baseline()
+        immutable = canonical(rows[self.day])
+        updates = self.tickets(finish=finish)
+        self.assertEqual(self.reconcile(rows, metadata, updates, cutoff=DEADLINE), [])
+        self.assertEqual(canonical(rows[self.day]), immutable)
+        audit = self.reconcile(rows, metadata, updates, cutoff=finish)
+        self.assertEqual({a['status'] for a in audit}, {'ADOPTED_FILL'})
+        self.assertTrue(all(a['received_after_decision_cutoff'] for a in audit))
+
+    def test_older_or_unavailable_history_does_not_change_baseline(self):
+        rows, metadata = self.baseline(10, 5, 'AVAILABLE')
+        old = self.tickets(finish='2025-03-07T06:00:00Z')
+        timeout = synthetic_source('margin', scope=DATE, status='TIMEOUT', finish=AS_OF)
+        audit = self.reconcile(rows, metadata, [*old, timeout])
+        self.assertEqual([a['status'] for a in audit],
+                         ['BASELINE_OR_OLDER', 'BASELINE_OR_OLDER', 'UNAVAILABLE'])
+        self.assertEqual((rows[self.day]['margin_100m'], rows[self.day]['foreign_futures_net_short']), (10, 5))
+
+
 class TrackAndRetryTests(unittest.TestCase):
     def test_outcome_requires_two_eligible_closes_and_calendar(self):
         day = date.fromisoformat(NEXT)
@@ -336,6 +414,62 @@ class TrackAndRetryTests(unittest.TestCase):
                          'SOURCE_RESTRICTION_MANUAL_REVIEW')
         self.assertEqual(retry_plan(DATE, '2025-03-10T01:00:00Z', [annual()])['status'],
                          'WINDOW_EXPIRED')
+
+    def _restriction_chain(self, status):
+        first = synthetic_source('margin', scope=DATE, status='HTTP_307')
+        later = synthetic_source('margin', scope=DATE, status=status, finish=AS_OF)
+        result = retry_plan(DATE, AS_OF, [annual(), first, later])
+        self.assertEqual(result['status'], 'SOURCE_RESTRICTION_MANUAL_REVIEW')
+        self.assertEqual(result['proposed_taipei'], [])
+        self.assertFalse(result['window_expired'])
+
+    def test_retry_307_then_timeout_preserves_restriction(self):
+        self._restriction_chain('TIMEOUT')
+
+    def test_retry_307_then_no_data_preserves_restriction(self):
+        self._restriction_chain('NOT_PUBLISHED_OR_NO_DATA')
+
+    def test_retry_307_remains_restricted_after_next_open_without_proposals(self):
+        attempts = [annual(), synthetic_source('margin', scope=DATE, status='HTTP_307')]
+        expired = retry_plan(DATE, '2025-03-10T01:00:00Z', attempts)
+        self.assertEqual(expired['status'], 'SOURCE_RESTRICTION_MANUAL_REVIEW')
+        self.assertTrue(expired['window_expired'])
+        self.assertEqual(expired['proposed_taipei'], [])
+
+    def test_retry_reads_the_same_restriction_after_process_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'raw').mkdir()
+            entries = []
+            def add(name, kind, scope, body, raw):
+                path = root / 'raw' / name
+                path.with_suffix('.json').write_bytes(raw)
+                if body is not None:
+                    path.with_suffix('.body').write_bytes(body)
+                entries.append({'kind': kind, 'member': 'raw/' + name, 'scope': scope,
+                                'receipt_sha256': digest(raw)})
+            cal = canonical({'stat': 'ok', 'date': '20250101', 'queryYear': 2025,
+                             'fields': ['日期', '名稱', '說明'], 'data': []})
+            add('calendar', 'calendar', '2025', cal,
+                receipt(cal, HOST + '/holidaySchedule/holidaySchedule?date=20250101&response=json'))
+            add('restriction', 'margin', DATE, b'restricted',
+                receipt(b'restricted', MARGIN, status=307))
+            add('timeout', 'margin', DATE, None,
+                receipt(b'', MARGIN, status=None, sha256=None, effective_url=None, error='TIMEOUT',
+                        started_at_utc='2025-03-07T07:15:00Z', completed_at_utc='2025-03-07T07:15:01Z'))
+            manifest = canonical({'schema_version': 1, 'mode': MODE, 'study_id': STUDY_ID,
+                                  'history_sha256': PIN, 'frozen_sha256': PIN, 'sources': entries})
+            spec = root / 'manifest.json'
+            spec.write_bytes(manifest)
+            cmd = [sys.executable, str(Path(__file__).with_name('shadow_retry.py')), str(root),
+                   str(spec), digest(manifest), '--session', DATE, '--as-of-utc', AS_OF]
+            first = subprocess.check_output(cmd)
+            second = subprocess.check_output(cmd)
+            self.assertEqual(first, second)
+            result = json.loads(second)
+            self.assertEqual(result['status'], 'SOURCE_RESTRICTION_MANUAL_REVIEW')
+            self.assertEqual([r['status'] for r in result['recorded_attempts']], ['HTTP_307', 'TIMEOUT'])
+            self.assertEqual(result['proposed_taipei'], [])
 
 
 if __name__ == '__main__':
