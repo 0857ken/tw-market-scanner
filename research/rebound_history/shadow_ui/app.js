@@ -327,6 +327,29 @@ function sourceTrace(v, parent) {
   }) : [node("p", "本版無保存的 HTTP 307 收據。", "subtle")]));
 }
 
+function dailyContext() {
+  const ctx = data.runtime_context;
+  if (!ctx) return;
+  byId("runtime-context").hidden = false;
+  byId("runtime-timing").replaceChildren(
+    row("市場資料核對日", ctx.target_date), row("最新完整研究觀察", ctx.research_date || "—"),
+    row("本機核對時間", clock(ctx.as_of_utc)), row("交易日資格", ctx.calendar_status)
+  );
+  const warning = ctx.turnover_quality?.quality || "UNVERIFIED";
+  const labels = {MATCH: "成交額口徑核對一致", MISMATCH: "成交額口徑不同",
+    UNVERIFIED: "成交額口徑尚未確認一致"};
+  const reasons = ctx.reasons.map(value => value === "NEW_DISTRIBUTIONS_NOT_ADMITTED"
+    ? "新來源仍待核准，隔離數值未進入研究帳本" : value);
+  byId("runtime-warnings").replaceChildren(...[...reasons, labels[warning]].map(
+    value => node("p", value, "alert")));
+  byId("runtime-sources").replaceChildren(...ctx.sources.map(entry => {
+    const item = node("dl", undefined, "source-card");
+    item.append(row("資料集", entry.dataset || "—"), row("報表最新日期", entry.last_data_date || "—"),
+      row("取得時間", clock(entry.received_at)), row("狀態", statusLabel(entry.status)));
+    return item;
+  }));
+}
+
 function render() {
   const v = selectedVersion();
   const parent = v.previous_decision_sha256 ? data.versions[v.previous_decision_sha256] : null;
@@ -351,3 +374,4 @@ byId("signal-filters").addEventListener("click", event => {
   }
 });
 render();
+dailyContext();

@@ -28,6 +28,14 @@
         <label for="version">觀察版本<select id="version"></select></label>
       </div>
     </div>
+    <section class="quality" id="runtime-context" aria-labelledby="runtime-heading" hidden>
+      <h2 id="runtime-heading">每日來源核對</h2>
+      <dl class="timing" id="runtime-timing"></dl>
+      <div id="runtime-warnings" class="alerts"></div>
+      <details class="trace-detail"><summary>報表日期、取得時間與來源狀態</summary>
+        <div id="runtime-sources"></div>
+      </details>
+    </section>
     <div id="market-metrics" class="metrics" aria-label="市場摘要"></div>
     <div class="quality" aria-labelledby="quality-heading">
       <div class="section-line">
