@@ -11,7 +11,7 @@ import daily_runtime as runtime
 from evidence_schema import unique_json
 from forward_review import canonical
 from pit_guard import as_utc
-from runtime_sources import API, WEB, acquisition, crosscheck, decode, roc_date
+from runtime_sources import API, WEB, MONTHLY_FORMAT, acquisition, crosscheck, decode, roc_date
 from shadow import MODE, STUDY_ID
 from shadow_sources import digest
 
@@ -28,9 +28,39 @@ CSV = ('日期,成交股數,成交金額,成交筆數,發行量加權股價指�
        '"1140307","32","2000","25","101.0","+1"\r\n').encode()
 
 
-def approved_calendar(day=TARGET):
-    return {'date': day, 'status': 'CONFIRMED_SESSION', 'reviewed_at_utc': RECEIVED,
-            'valid_until_utc': '2025-12-31T23:59:59Z', 'evidence_sha256': PIN}
+def save(root, name, item):
+    raw = item if isinstance(item, bytes) else canonical(item)
+    (root / name).write_bytes(raw)
+    return digest(raw)
+
+
+def annual_calendar(root, day=TARGET, closed=()):
+    year = day[:4]
+    original = {'stat': 'ok', 'date': year + '0101', 'queryYear': int(year),
+                'fields': ['日期', '名稱', '說明'], 'data': list(closed)}
+    review = {'schema_version': 1, 'kind': 'ANNUAL_CALENDAR', 'year': int(year),
+              'conclusion': 'CALENDAR_REVIEWED', 'edition': 'synthetic',
+              'source': 'annual.json', 'source_sha256': save(root, 'annual.json', original),
+              'source_url': WEB + 'holidaySchedule/holidaySchedule?response=json&date=' + year + '0101',
+              'acquired_at_utc': year + '-01-01T05:00:00Z',
+              'reviewed_at_utc': year + '-01-02T05:00:00Z',
+              'valid_until_utc': year + '-12-31T00:00:00Z', 'reviewer': 'synthetic reviewer'}
+    return {'date': day, 'status': 'CONFIRMED_SESSION', 'review': 'annual-review.json',
+            'review_sha256': save(root, 'annual-review.json', review)}
+
+
+def monthly_source(dataset, day, *, reference=None, include=True):
+    from series import PRICE, TURN
+    day = date.fromisoformat(day)
+    stamp = (reference or day.isoformat()).replace('-', '')
+    path = ('TAIEX/MI_5MINS_HIST' if dataset == '11755' else 'afterTrading/FMTQIK')
+    notes = (['當日統計資訊含大盤、零股、盤後定價及鉅額交易，不含拍賣、標購。',
+              '外幣成交值係以本公司當日下午3時30分公告匯率換算後加入成交金額。'] if include else
+             ['當日統計資訊含一般、零股、盤後定價，不含鉅額、拍賣、標購。', '不加計外幣交易證券交易金額。'])
+    numbers = ['100', '103', '99', '101'] if dataset == '11755' else ['32', '2000', '25', '101', '+1']
+    body = canonical({'stat': 'OK', 'date': stamp, 'fields': PRICE if dataset == '11755' else TURN,
+                      'data': [[f'{day.year-1911:03d}/{day:%m/%d}', *numbers]], 'notes': notes})
+    return WEB + f'rwd/zh/{path}?date={stamp}&response=json', body
 
 
 def wrapped(body, url=QUOTE, code=200, **extra):
@@ -113,6 +143,36 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'synthetic HTTP'):
             acquisition(e, CSV, b'{}', TARGET, as_utc(CUTOFF))
 
+    def test_s07_manual_monthly_json_uses_verified_routes_and_preserves_raw_metadata(self):
+        for dataset in ('11755', '11672'):
+            url, body = monthly_source(dataset, '2024-11-15')
+            entry = {'dataset': dataset, 'format': MONTHLY_FORMAT, 'url': url,
+                     'acquisition': 'MANUAL_DOWNLOAD', 'imported_by': 'synthetic operator',
+                     'downloaded_at_utc': '2024-12-01T00:00:00Z',
+                     'recorded_at_utc': RECEIVED, 'body_sha256': digest(body)}
+            with self.subTest(dataset=dataset):
+                result = acquisition(entry, body, None, '2024-11-15', as_utc(CUTOFF))
+                self.assertEqual(result['evidence_status'], 'CANDIDATE_ONLY')
+                self.assertEqual(result['report_reference'], '2024-11-15')
+                self.assertEqual(result['imported_by'], 'synthetic operator')
+                self.assertEqual(result['http']['status'], 'UNKNOWN')
+                self.assertEqual(result['body_sha256'], digest(body))
+                self.assertFalse(result['research_admitted'])
+                self.assertEqual(acquisition(entry, body, None, TARGET, as_utc(CUTOFF))['evidence_status'],
+                                 'WRONG_MONTH')
+                for bad in (url.replace('20241115', '20241114'), url.replace('response=json', 'response=csv'),
+                            url + '&proxy=yes', url.replace('www.twse.com.tw', 'example.invalid')):
+                    with self.assertRaises(ValueError):
+                        acquisition({**entry, 'url': bad}, body, None, TARGET, as_utc(CUTOFF))
+
+    def test_s07_monthly_wrong_unit_duplicate_and_wrong_day(self):
+        url, body = monthly_source('11672', TARGET)
+        item = unique_json(body)
+        for changes in ({'fields': [*item['fields'][:2], '成交金額（千元）', *item['fields'][3:]]},
+                        {'data': item['data'] * 2}, {'data': [['114/02/07', *item['data'][0][1:]]]}):
+            with self.assertRaises(ValueError):
+                decode('11672', MONTHLY_FORMAT, url, canonical({**item, **changes}))
+
     def test_market_financing_cannot_use_11680(self):
         body = canonical([{'個股': 'synthetic'}])
         e, receipt = wrapped(body, API + 'exchangeReport/MI_MARGN')
@@ -122,17 +182,18 @@ class DistributionTests(unittest.TestCase):
 
 
 class QualificationTests(unittest.TestCase):
-    def test_calendar_manual_day_no_extrapolation_and_aged_restrictions(self):
-        value = approved_calendar()
+    def test_calendar_demands_verified_day_expiry_and_sticky_restriction(self):
         cut = as_utc(CUTOFF)
-        self.assertEqual(runtime.calendar_gate(value, TARGET, cut, True),
+        value = {'date': TARGET, 'status': 'MANUAL_SINGLE_SESSION'}
+        self.assertEqual(runtime.calendar_gate(value, TARGET, cut), 'UNCONFIRMED_SESSION')
+        self.assertEqual(runtime.calendar_gate(value, TARGET, cut, True, verified=value),
                          'SOURCE_RESTRICTION_MANUAL_REVIEW')
-        value['status'] = 'MANUAL_SINGLE_SESSION'
-        self.assertEqual(runtime.calendar_gate(value, TARGET, cut, True), 'MANUAL_SINGLE_SESSION')
+        self.assertEqual(runtime.calendar_gate(value, TARGET, cut, verified=value), 'MANUAL_SINGLE_SESSION')
         with self.assertRaisesRegex(ValueError, 'exact date'):
-            runtime.calendar_gate(value, '2025-03-10', cut)
-        value = {**approved_calendar(), 'valid_until_utc': RECEIVED}
-        self.assertEqual(runtime.calendar_gate(value, TARGET, cut), 'STALE_CALENDAR')
+            runtime.calendar_gate(value, '2025-03-10', cut, verified=value)
+        value['status'] = 'CONFIRMED_SESSION'
+        verified = {'year': 2025, 'valid_through': as_utc(RECEIVED), 'closed': {}}
+        self.assertEqual(runtime.calendar_gate(value, TARGET, cut, verified=verified), 'STALE_CALENDAR')
 
     def test_s03_does_not_confuse_values_with_scope_or_change_frozen_signal(self):
         day = date.fromisoformat(TARGET)
@@ -141,10 +202,10 @@ class QualificationTests(unittest.TestCase):
                      unit='TWD', trade_types='REGULAR')
         vector = [dict(date=d, amount=2000, receipt_sha256=PIN, scope=scope.copy(),
                        scope_evidence_sha256=PIN, session_specific=True, edition='OPEN') for d in dates]
-        self.assertEqual(runtime.turnover_quality(TARGET, dates, vector)['quality'], 'MATCH')
+        self.assertEqual(runtime.turnover_quality(TARGET, dates, vector)['quality'], 'UNVERIFIED')
         vector[0]['scope']['block_trades'] = 'EXCLUDED'
         result = runtime.turnover_quality(TARGET, dates, vector, False)
-        self.assertEqual(result['quality'], 'MISMATCH')
+        self.assertEqual(result['quality'], 'UNVERIFIED')
         self.assertIs(result['frozen_signal'], False)
         self.assertEqual(len(result['prior20']), 20)
         vector[0]['session_specific'] = False
@@ -161,12 +222,9 @@ class DailyTransactionTests(unittest.TestCase):
         self.evidence = self.root / 'evidence'
         self.evidence.mkdir()
         self.out = self.root / 'runtime'
-        cal = self.evidence / 'cal.txt'
-        cal.write_bytes(b'synthetic adjudication')
         self.plan = {'schema_version': 1, 'mode': 'REHEARSE_APPROVED_ENGINE', 'date': TARGET,
                      'as_of_utc': CUTOFF, 'decision_cutoff_utc': CUTOFF, 'previous_release': None,
-                     'calendar': {**approved_calendar(), 'evidence_sha256': digest(cal.read_bytes()),
-                                  'evidence': cal.name},
+                     'calendar': annual_calendar(self.evidence),
                      'imports': [], 'engine': {'evidence_root': '.', 'manifest': 'engine.json',
                                               'manifest_sha256': PIN}}
 
@@ -230,6 +288,115 @@ class DailyTransactionTests(unittest.TestCase):
         self.assertFalse(observer.called)
         self.assertFalse((self.out / 'CURRENT').exists())
         self.assertEqual(unique_json((dest / 'result.json').read_bytes())['status'], 'BLOCKED')
+
+    def isolated_result(self, **changes):
+        plan = {**self.plan, 'mode': 'ISOLATED_ONLY', **changes}
+        return unique_json((self.execute(plan) / 'result.json').read_bytes())
+
+    def test_s05_and_s06_reject_reported_unrelated_file_and_weekends(self):
+        file = 'unrelated.txt'
+        pin = save(self.evidence, file, b'Not a TWSE report or review.')
+        day = date.fromisoformat(TARGET)
+        dates = [(day - timedelta(days=i)).isoformat() for i in range(20, -1, -1)]
+        scope = dict(market='TWSE_LISTED', block_trades='INCLUDED', foreign_currency='INCLUDED',
+                     unit='TWD', trade_types='REGULAR')
+        vector = [dict(date=d, amount=2000, receipt_sha256=PIN, scope=scope,
+                       scope_evidence=file, scope_evidence_sha256=pin, session_specific=True,
+                       edition='OPEN') for d in dates]
+        legacy = {'date': TARGET, 'status': 'MANUAL_SINGLE_SESSION', 'evidence': file,
+                  'evidence_sha256': pin, 'reviewed_at_utc': RECEIVED}
+        result = self.isolated_result(calendar=legacy, turnover_vector=vector, turnover_dates=dates)
+        self.assertEqual(result['calendar_status'], 'UNCONFIRMED_SESSION')
+        self.assertEqual(result['calendar_evidence']['qualification'], 'LEGACY_REFERENCE_ONLY')
+        self.assertEqual(result['turnover_quality']['quality'], 'UNVERIFIED')
+        self.assertFalse((self.out / 'CURRENT').exists())
+
+    def scope_fixture(self, *, mismatch=False):
+        day = date.fromisoformat(TARGET)
+        dates = [(day - timedelta(days=i)).isoformat() for i in range(45, -1, -1)
+                 if (day - timedelta(days=i)).weekday() < 5][-21:]
+        rows, imports = [], []
+        for d in dates:
+            included = not (mismatch and d == dates[0])
+            url, body = monthly_source('11672', d, include=included)
+            entry, receipt = wrapped(body, url)
+            paths = {'body': d + '.body', 'receipt': d + '.http'}
+            save(self.evidence, paths['body'], body)
+            save(self.evidence, paths['receipt'], receipt)
+            imports.append({**entry, **paths, 'dataset': '11672', 'format': MONTHLY_FORMAT})
+            scope = dict(market='TWSE_LISTED', block_trades='INCLUDED' if included else 'EXCLUDED',
+                         foreign_currency='INCLUDED' if included else 'EXCLUDED', unit='TWD',
+                         trade_types='REGULAR_ODD_LOT_AFTER_HOURS_EXCLUDING_AUCTION_TENDER')
+            review = {'schema_version': 1, 'kind': 'TURNOVER_SCOPE', 'date': d,
+                      'scope': scope, 'conclusion': 'NOTES_APPLY_TO_SESSION', 'edition': digest(body),
+                      'source_url': url, 'source_sha256': digest(body), 'receipt_sha256': digest(receipt),
+                      'reviewer': 'synthetic reviewer', 'reviewed_at_utc': RECEIVED}
+            name = d + '.review'
+            rows.append({'date': d, 'amount': 2000, 'scope': scope, 'edition': digest(body),
+                         'receipt_sha256': digest(receipt), 'session_specific': True,
+                         'scope_evidence': name, 'scope_evidence_sha256': save(self.evidence, name, review)})
+        return {'turnover_dates': dates, 'turnover_vector': rows, 'imports': imports}
+
+    def test_s05_preserves_true_match_mismatch_and_freezes_signal_separately(self):
+        matched = self.isolated_result(**self.scope_fixture())['turnover_quality']
+        self.assertEqual(matched['quality'], 'MATCH')
+        self.assertEqual(len(matched['prior20']), 20)
+        self.assertIsNone(matched['frozen_signal'])
+        self.assertEqual(matched['frozen_multiple'], '1.4')
+        self.assertTrue((self.out / 'local-evidence' / matched['numerator']['scope_evidence_sha256'] /
+                         'original').is_file())
+        mismatched = self.isolated_result(**self.scope_fixture(mismatch=True))['turnover_quality']
+        self.assertEqual(mismatched['quality'], 'MISMATCH')
+        self.assertEqual(mismatched['conflict_axes'], ['block_trades', 'foreign_currency'])
+        self.assertEqual(matched['prior20'][0]['amount'], mismatched['prior20'][0]['amount'])
+
+    def test_s05_no_match_with_forged_receipt_unrelated_review_or_omitted_session(self):
+        fixture = self.scope_fixture()
+        for field, replacement in [('receipt_sha256', PIN), ('edition', 'forged'), ('amount', 2001),
+                                   ('scope_evidence', 'unrelated.txt')]:
+            plan = deepcopy(fixture)
+            row = plan['turnover_vector'][0]
+            row[field] = replacement
+            if field == 'scope_evidence':
+                row['scope_evidence_sha256'] = save(self.evidence, replacement, b'unrelated')
+            with self.subTest(field=field):
+                self.assertEqual(self.isolated_result(**plan)['turnover_quality']['quality'], 'UNVERIFIED')
+        moved = '2025-02-01'
+        fixture['turnover_dates'][0] = moved
+        fixture['turnover_vector'][0]['date'] = moved
+        self.assertEqual(self.isolated_result(**fixture)['turnover_quality']['quality'], 'UNVERIFIED')
+
+    def test_s06_single_day_requires_matching_official_fields_date_reviewer_and_clock(self):
+        source = 'single.body'
+        review_file = 'single.review'
+        review = {'schema_version': 1, 'kind': 'SINGLE_SESSION', 'date': TARGET, 'conclusion': 'TRADED',
+                  'source_url': QUOTE, 'dataset': '11755', 'format': 'JSON', 'source': source,
+                  'source_sha256': save(self.evidence, source, canonical([OHLC])),
+                  'acquired_at_utc': RECEIVED, 'reviewed_at_utc': RECEIVED, 'reviewer': 'synthetic reviewer'}
+        calendar = {'date': TARGET, 'status': 'MANUAL_SINGLE_SESSION', 'review': review_file}
+        def evaluate(changes):
+            return self.isolated_result(calendar={**calendar, 'review_sha256':
+                save(self.evidence, review_file, {**review, **changes})})['calendar_status']
+        self.assertEqual(evaluate({}), 'MANUAL_SINGLE_SESSION')
+        for change in ({'date': DAY}, {'source_url': 'https://example.invalid/'}, {'source_sha256': PIN},
+                       {'reviewer': ''}, {'reviewed_at_utc': '2025-03-07T09:00:00Z'},
+                       {'source_sha256': save(self.evidence, 'other.body', b'unrelated'),
+                        'source': 'other.body'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                evaluate(change)
+
+    def test_s06_annual_version_binds_year_closure_and_expiry(self):
+        entry = annual_calendar(self.evidence, closed=[[TARGET, '臨時休市', '臨時公告']])
+        self.assertEqual(self.isolated_result(calendar=entry)['calendar_status'], 'UNCONFIRMED_SESSION')
+        self.assertEqual(self.isolated_result(calendar={**entry, 'status': 'EMERGENCY_CLOSED'})['calendar_status'],
+                         'EMERGENCY_CLOSED')
+        review = unique_json((self.evidence / entry['review']).read_bytes())
+        changed = {**entry, 'review_sha256': save(self.evidence, entry['review'],
+                                                  {**review, 'valid_until_utc': RECEIVED})}
+        self.assertEqual(self.isolated_result(calendar=changed)['calendar_status'], 'STALE_CALENDAR')
+        changed = {**entry, 'review_sha256': save(self.evidence, entry['review'], {**review, 'year': 2024})}
+        with self.assertRaisesRegex(ValueError, 'year'):
+            self.isolated_result(calendar=changed)
 
     def test_archived_restriction_sticks_on_future_runs(self):
         url = WEB + 'holidaySchedule/holidaySchedule?response=json&date=20250101'
@@ -336,17 +503,13 @@ class FullSyntheticRuntimeTests(unittest.TestCase):
             manifest = canonical({'schema_version':1,'mode':MODE,'study_id':STUDY_ID,'sources':sources,
                                   'history_sha256':digest(history.read_bytes()), 'frozen_sha256':digest(frozen.read_bytes())})
             (evidence/'engine.json').write_bytes(manifest)
-            guide = evidence/'calendar.txt'
-            guide.write_bytes(b'synthetic approved calendar reference')
             plan_path = root/'plan.json'
 
             def run(day, parent=None, late_pin=None):
                 cutoff = day + ('T09:00:00Z' if late_pin else 'T07:00:00Z')
                 record = {'schema_version':1,'mode':'REHEARSE_APPROVED_ENGINE','date':day,
                           'as_of_utc':cutoff,'decision_cutoff_utc':day+'T08:00:00Z','previous_release':parent,
-                          'imports':[], 'calendar': {'date':day,'status':'CONFIRMED_SESSION',
-                          'reviewed_at_utc':'2021-01-02T05:00:00Z','valid_until_utc':'2021-12-31T00:00:00Z',
-                          'evidence':'calendar.txt','evidence_sha256':digest(guide.read_bytes())},
+                          'imports':[], 'calendar': annual_calendar(evidence, day),
                           'engine': {'evidence_root':'.','manifest':'engine.json','manifest_sha256':digest(manifest),
                                      'previous_decision_sha256':late_pin}}
                 raw = canonical(record)

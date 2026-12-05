@@ -9,6 +9,7 @@ from evidence_schema import iso_date, unique_json
 from forward_review import canonical
 from pit_guard import TZ, as_utc
 from shadow_sources import MAX_BODY, digest, market_close, pin
+from series import price_month
 
 INDEX = '發行量加權股價指數'
 API = 'https://openapi.twse.com.tw/v1/'
@@ -40,9 +41,26 @@ UNITS = {
     '11680': {},
 }
 PARSER = 'TWSE_DISTRIBUTION_V1'
+MONTHLY_FORMAT = 'MONTHLY_JSON'
+MONTHLY_PARSER = 'TWSE_RWD_MONTHLY_V1'
+MONTHLY_PATHS = {'11755': 'rwd/zh/TAIEX/MI_5MINS_HIST',
+                 '11672': 'rwd/zh/afterTrading/FMTQIK'}
+
+
+def monthly_reference(dataset, url):
+    path = MONTHLY_PATHS.get(dataset)
+    if path is None or not isinstance(url, str) or not re.fullmatch(
+        re.escape(WEB + path) + r'\?date=[0-9]{8}&response=json', url
+    ):
+        raise ValueError('dated monthly URL outside observed routes')
+    stamp = re.search(r'date=([0-9]{8})', url)[1]
+    return date(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:])).isoformat()
 
 
 def route(dataset, fmt, url):
+    if fmt == MONTHLY_FORMAT:
+        monthly_reference(dataset, url)
+        return ()
     if dataset == 'CALENDAR_RESTRICTION' and fmt == 'HTTP':
         if not isinstance(url, str) or not re.fullmatch(
             r'https://www\.twse\.com\.tw/(?:rwd/zh/)?holidaySchedule/holidaySchedule\?'
@@ -107,6 +125,27 @@ def _input_rows(body, fmt, columns):
 
 
 def decode(dataset, fmt, url, body):
+    if fmt == MONTHLY_FORMAT:
+        reference = monthly_reference(dataset, url)
+        kind = 'ohlc' if dataset == '11755' else 'turnover'
+        obj = unique_json(body)
+        if (not isinstance(obj, dict) or not isinstance(obj.get('date'), str) or
+                not isinstance(obj.get('data'), list) or not isinstance(obj.get('fields'), list) or
+                any(not isinstance(row, list) or any(not isinstance(cell, str) for cell in row)
+                    for row in obj['data'])):
+            raise ValueError('malformed dated monthly report')
+        parsed = price_month(body, reference[:7], kind, response_date=reference.replace('-', ''), exact=True)
+        rows = {}
+        for day, row in zip(parsed, obj['data'], strict=True):
+            if kind == 'ohlc':
+                rows[day.isoformat()] = dict(zip(parsed[day], map(_value, row[1:]), strict=True))
+            else:
+                shares, amount, trades = (_value(value, integer=True, nonnegative=True) for value in row[1:4])
+                if min(shares, amount, trades) <= 0:
+                    raise ValueError('nonpositive market row')
+                rows[day.isoformat()] = dict(shares=shares, amount=amount, trades=trades,
+                                           close=_value(row[4]), change=_value(row[5]))
+        return rows, digest(canonical(obj['fields']))
     columns = route(dataset, fmt, url)
     if dataset in ('11680', 'CALENDAR_RESTRICTION'):
         raise ValueError('source cannot populate OHLC, turnover or market financing')
@@ -148,6 +187,7 @@ def acquisition(entry, body, receipt_bytes, target, cutoff):
         raise ValueError('receipt or import is after the local as-of')
     dataset, fmt, url = (entry[k] for k in ('dataset', 'format', 'url'))
     route(dataset, fmt, url)
+    reference = monthly_reference(dataset, url) if fmt == MONTHLY_FORMAT else None
     kind = entry['acquisition']
     request = {'method': 'UNKNOWN', 'started_at_utc': 'UNKNOWN', 'completed_at_utc': 'UNKNOWN',
                'effective_url': 'UNKNOWN', 'status': 'UNKNOWN', 'content_type': 'UNKNOWN',
@@ -164,9 +204,14 @@ def acquisition(entry, body, receipt_bytes, target, cutoff):
                 not started <= finished <= received or type(receipt['bytes']) is not int or
                 receipt['bytes'] != len(body) or pin(receipt['sha256']) != digest(body)):
             raise ValueError('HTTP receipt, URL, time or body mismatch')
+        content_type = headers.get('content-type', 'UNKNOWN')
+        if fmt == MONTHLY_FORMAT and isinstance(receipt.get('type'), str):
+            if content_type not in ('UNKNOWN', receipt['type']):
+                raise ValueError('conflicting receipt content types')
+            content_type = receipt['type']
         request = {**request, 'method': receipt.get('method', 'UNKNOWN'), 'started_at_utc': started.isoformat(),
                    'completed_at_utc': finished.isoformat(), 'effective_url': receipt['effective_url'],
-                   'status': receipt['status'], 'content_type': headers.get('content-type', 'UNKNOWN'),
+                   'status': receipt['status'], 'content_type': content_type,
                    'request_id': headers.get('x-request-id', 'UNKNOWN'), 'http_date': headers.get('date', 'UNKNOWN'),
                    'etag': headers.get('etag', 'UNKNOWN'), 'last_modified': headers.get('last-modified', 'UNKNOWN')}
     elif kind in ('MANUAL_DOWNLOAD', 'TRANSCRIPTION', 'SCREENSHOT'):
@@ -193,11 +238,13 @@ def acquisition(entry, body, receipt_bytes, target, cutoff):
         quality = 'REFERENCE_ONLY'
     else:
         mime = str(request['content_type']).lower().split(';')[0]
-        if kind == 'HTTP' and mime not in {'JSON': {'application/json'}, 'CSV': {'text/csv'}}[fmt]:
+        if kind == 'HTTP' and mime not in {'JSON': {'application/json'}, 'MONTHLY_JSON': {'application/json'}, 'CSV': {'text/csv'}}[fmt]:
             raise ValueError('HTTP MIME type conflicts with declared format')
         rows, schema = decode(dataset, fmt, url, body)
         capture = as_utc(request['started_at_utc']) if kind == 'HTTP' else (
             as_utc(entry['downloaded_at_utc']) if entry.get('downloaded_at_utc') else received)
+        if reference is not None and iso_date(reference) > capture.astimezone(TZ).date():
+            raise ValueError('monthly reference follows acquisition')
         if rows and market_close(iso_date(max(rows))) > capture:
             raise ValueError('distribution row follows acquisition')
         if target.isoformat() in rows:
@@ -209,12 +256,13 @@ def acquisition(entry, body, receipt_bytes, target, cutoff):
         else:
             quality = 'NO_ROW'
     return {'dataset': dataset, 'format': fmt, 'producer': 'TWSE', 'url': url,
+            'report_reference': reference,
             'acquisition': kind, 'evidence_status': quality, 'research_admitted': False,
             'recorded_at_utc': received.isoformat(), 'timezone': 'Asia/Taipei',
             'downloaded_at_utc': entry.get('downloaded_at_utc') or 'UNKNOWN',
             'imported_by': entry.get('imported_by'), 'http': request, 'rows': rows,
             'body_sha256': digest(body), 'receipt_sha256': digest(receipt_bytes) if receipt_bytes else None,
-            'bytes': len(body), 'parser_version': PARSER, 'schema_sha256': schema,
+            'bytes': len(body), 'parser_version': MONTHLY_PARSER if fmt == MONTHLY_FORMAT else PARSER, 'schema_sha256': schema,
             'distribution_edition': request['etag'] if request['etag'] != 'UNKNOWN' else digest(body),
             'units': UNITS.get(dataset, {}), 'market': 'TWSE_LISTED', 'product': INDEX if dataset != '11680' else None}
 

@@ -11,6 +11,7 @@ from evidence_schema import iso_date, unique_json
 from forward_review import canonical
 from pit_guard import TZ, as_utc
 from runtime_sources import acquisition, crosscheck
+from runtime_reviews import annual_review, audited_scope, single_session_review, verified_days
 from shadow import MODE, STUDY_ID, observe
 from shadow_sources import digest, market_close, pin, pinned_bytes, private_path, read_bytes
 from shadow_ui.render import dataset, render
@@ -23,32 +24,41 @@ SCOPE_AXES = ('market', 'block_trades', 'foreign_currency', 'unit', 'trade_types
 MODES = {'ISOLATED_ONLY', 'REHEARSE_APPROVED_ENGINE'}
 
 
-def calendar_gate(entry, day, cutoff, restricted=False):
+def calendar_gate(entry, day, cutoff, restricted=False, *, verified=None):
     state = entry['status']
+    target = iso_date(day)
     if state not in CALENDAR_STATES or entry['date'] != day:
         raise ValueError('calendar evidence is only valid for its exact date')
-    if state in {'CONFIRMED_SESSION', 'MANUAL_SINGLE_SESSION', 'EMERGENCY_CLOSED', 'WEEKEND_OR_CLOSED'}:
-        pin(entry['evidence_sha256'])
-        reviewed = as_utc(entry['reviewed_at_utc'])
-        if reviewed > cutoff:
-            raise ValueError('calendar reviewed after cutoff')
-        if state == 'CONFIRMED_SESSION' and as_utc(entry['valid_until_utc']) < cutoff:
-            return 'STALE_CALENDAR'
-        if state == 'MANUAL_SINGLE_SESSION' and reviewed < market_close(iso_date(day)):
-            raise ValueError('single-session adjudication requires after-close review')
-    if restricted and state not in {'MANUAL_SINGLE_SESSION', 'EMERGENCY_CLOSED', 'WEEKEND_OR_CLOSED'}:
+    if restricted:
         return 'SOURCE_RESTRICTION_MANUAL_REVIEW'
-    return state
+    if state == 'MANUAL_SINGLE_SESSION':
+        if verified is not None and verified.get('date') == day and target.weekday() < 5:
+            return state
+    elif state in {'CONFIRMED_SESSION', 'WEEKEND_OR_CLOSED', 'EMERGENCY_CLOSED'}:
+        if verified is not None and verified['year'] == target.year:
+            if cutoff > verified['valid_through']:
+                return 'STALE_CALENDAR'
+            is_closed = target.weekday() >= 5 or target in verified['closed']
+            if state == 'WEEKEND_OR_CLOSED' and is_closed:
+                return state
+            if state == 'EMERGENCY_CLOSED' and target in verified['closed']:
+                if any('臨時' in value for value in verified['closed'][target]):
+                    return state
+            if state == 'CONFIRMED_SESSION' and not is_closed:
+                return state
+    else:
+        return state
+    return 'UNCONFIRMED_SESSION'
 
 
-def turnover_quality(day, expected_dates, vector, frozen_value=None):
+def turnover_quality(day, expected_dates, vector, frozen_value=None, *, audited=None):
     """Compare evidenced scopes; never infer them from matching amounts."""
     if len(expected_dates) != 21 or expected_dates != sorted(set(expected_dates)) or expected_dates[-1] != day:
         raise ValueError('S03 requires the numerator and its preceding 20 trading dates')
     if [r['date'] for r in vector] != expected_dates:
         raise ValueError('turnover source vector differs from expected trading days')
     known = {axis: set() for axis in SCOPE_AXES}
-    fully_proven = True
+    fully_proven = audited is not None
     for row in vector:
         iso_date(row['date'])
         if row['receipt_sha256'] is None and row.get('evidence_kind') == 'TRANSCRIPTION':
@@ -60,22 +70,16 @@ def turnover_quality(day, expected_dates, vector, frozen_value=None):
         declared_scope = row['scope']
         if set(declared_scope) != set(SCOPE_AXES):
             raise ValueError('incomplete turnover scope')
-        witness = row.get('scope_evidence_sha256')
-        if witness is not None:
-            pin(witness)
-        comparable = (row['receipt_sha256'] is not None and witness is not None
-                      and row.get('session_specific') is True and bool(row.get('edition')))
-        if comparable:
-            for axis in SCOPE_AXES:
-                value = declared_scope[axis]
-                if value not in (None, 'UNKNOWN'):
-                    if not isinstance(value, str):
-                        raise ValueError('turnover scope values must be named')
-                    known[axis].add(value)
-                else:
-                    fully_proven = False
-        else:
+        verified = audited.get(row['date']) if audited is not None else None
+        if verified is None:
             fully_proven = False
+            continue
+        for axis in SCOPE_AXES:
+            value = verified[axis]
+            if value in (None, 'UNKNOWN'):
+                fully_proven = False
+            else:
+                known[axis].add(value)
     conflict = sorted(axis for axis in SCOPE_AXES if len(known[axis]) > 1)
     return {'quality': 'MISMATCH' if conflict else 'MATCH' if fully_proven else 'UNVERIFIED',
             'conflict_axes': conflict, 'numerator': vector[-1], 'prior20': vector[:-1],
@@ -248,6 +252,56 @@ def _plan(root, plan):
     return cutoff
 
 
+def _calendar_evidence(root, store, entry, day, cutoff):
+    def load(path, sha):
+        body = pinned_bytes(_path(root, path), sha)
+        _immutable(store / 'local-evidence' / digest(body), {'original': body})
+        return body
+
+    if 'evidence_sha256' in entry:
+        load(entry['evidence'], entry['evidence_sha256'])
+    raw = load(entry['review'], entry['review_sha256']) if 'review' in entry else None
+    if entry['status'] == 'MANUAL_SINGLE_SESSION':
+        single = single_session_review(raw, load, day, cutoff) if raw is not None else None
+        annual = annual_review(load(entry['annual_review'], entry['annual_review_sha256']), load,
+                               cutoff) if 'annual_review' in entry else None
+        if annual is not None and cutoff > annual['valid_through']:
+            annual = None
+        return single, annual, single
+    if raw is not None and entry['status'] in {'CONFIRMED_SESSION', 'WEEKEND_OR_CLOSED', 'EMERGENCY_CLOSED'}:
+        annual = annual_review(raw, load, cutoff)
+        return annual, annual if cutoff <= annual['valid_through'] else None, annual['review']
+    return None, None, None
+
+
+def _scope_evidence(root, store, plan, records, annual, cutoff):
+    vector = plan['turnover_vector']
+    expected = plan['turnover_dates']
+    days = verified_days(plan['date'], annual)
+    if days is None or days != expected or days[-1] != plan['date']:
+        return turnover_quality(plan['date'], expected, vector)
+    admitted = {r.get('receipt_sha256'): r for r in records if r.get('receipt_sha256') and r['rows']}
+    scopes = {}
+    for row in vector:
+        receipt_pin = row['receipt_sha256']
+        proof_pin = row.get('scope_evidence_sha256')
+        if receipt_pin not in admitted or proof_pin is None or not row.get('scope_evidence'):
+            continue
+        record = admitted[receipt_pin]
+        source = store / 'evidence' / record['evidence_key']
+        body = pinned_bytes(source / 'response.body', record['body_sha256'])
+        pinned_bytes(source / 'receipt.json', receipt_pin)
+        try:
+            raw = pinned_bytes(_path(root, row['scope_evidence']), proof_pin)
+            scope = audited_scope(row, raw, record, body, cutoff)
+            _immutable(store / 'local-evidence' / digest(raw), {'original': raw})
+            scopes[row['date']] = scope
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            # Unrelated local text, missing pins and unsupported notes are not evidence.
+            continue
+    return turnover_quality(plan['date'], expected, vector, audited=scopes)
+
+
 def _seed(root, plan):
     option = plan.get('seed')
     if option is None:
@@ -276,8 +330,10 @@ def run(root, plan_path, plan_sha, out, *, before_switch=None):
         restrictions = _restrictions(out, cutoff)
         calendar_restricted = any('holidaySchedule/holidaySchedule?' in url and 'date=' + day[:4] + '0101' in url
                                   for url in restrictions)
-        cal = calendar_gate(plan['calendar'], day, cutoff, calendar_restricted)
-        scopes = turnover_quality(day, plan['turnover_dates'], plan['turnover_vector']) if 'turnover_vector' in plan else None
+        verified, annual, review = _calendar_evidence(root, out, plan['calendar'], day, cutoff)
+        cal = calendar_gate(plan['calendar'], day, cutoff, calendar_restricted, verified=verified)
+        scopes = (_scope_evidence(root, out, plan, records, None if calendar_restricted else annual, cutoff)
+                  if 'turnover_vector' in plan else None)
         previous_versions = prior / 'versions' if prior else _seed(root, plan)
         latest = max((unique_json(p.read_bytes())['date']
                       for p in previous_versions.rglob('shadow.json')), default=None) if previous_versions else None
@@ -295,6 +351,10 @@ def run(root, plan_path, plan_sha, out, *, before_switch=None):
         if any(r['evidence_status'] == 'REJECTED' for r in records):
             reasons.append('INVALID_IMPORTED_EVIDENCE')
         context = _context(plan, records, cal, scopes, restrictions, latest, reasons)
+        context['calendar_evidence'] = review or {
+            'date': day, 'claimed_status': plan['calendar']['status'],
+            'evidence_sha256': plan['calendar'].get('evidence_sha256'),
+            'qualification': 'LEGACY_REFERENCE_ONLY' if plan['calendar'].get('evidence_sha256') else 'NO_VERIFIED_REVIEW'}
         if reasons:
             return _diagnostic(out, context, plan_sha, previous_versions, records)
         return _rehearse(root, out, plan, plan_sha, previous_versions, records, context, scopes, before_switch)
