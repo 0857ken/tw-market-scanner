@@ -1,7 +1,8 @@
 (() => {
   const expect = (condition, description) => { if (!condition) throw new Error(description); };
   const get=id=>document.getElementById(id);
-  const data=JSON.parse(get("product-data").textContent);
+  const sealed=get("product-data").textContent;
+  const data=JSON.parse(sealed);
   const fits=()=>expect(document.documentElement.scrollWidth <= innerWidth, "horizontal overflow");
   const emit=(e,kind)=>e.dispatchEvent(new Event(kind,{bubbles:true}));
   fits();
@@ -76,6 +77,36 @@
   const drawn=canvas.getContext("2d").getImageData(0,0,canvas.width,canvas.height).data;
   expect(drawn.some((value,i)=>i%4===3 && value>0),"canvas content");
   fits();
+  const labDate=get("lab-date");
+  const lastDate=labDate.value, ref=data.lab.references[lastDate];
+  expect(get("lab-signals").querySelectorAll("[data-state]").length===15,"15 lab signal states");
+  expect(get("lab-signals").querySelector('[data-signal="kd_k20"]').dataset.state==="UNKNOWN","missing KD window");
+  get("lab-close").value="-1";emit(get("lab-close"),"input");
+  expect(get("lab-error").textContent.length>0,"invalid price visible");
+  get("lab-close").value=String(ref.close);emit(get("lab-close"),"input");
+  expect(!get("lab-error").textContent,"valid price restores");
+  get("lab-slider").value=(ref.close*.98).toFixed(2);emit(get("lab-slider"),"input");
+  expect(Number(get("lab-close").value)<ref.close,"slider sets assumed price");
+  get("scenario-tab").click();fits();
+  expect(get("scenario-cards").children[0].children.length===4,"scene count");
+  get("scenario-cards").querySelector("button").click();fits();
+  expect(get("analog-preset").value==="A","scene to analogy");
+  get("analog-preset").value="";
+  get("analog-low").value="100";get("analog-high").value="100";get("analog-run").click();
+  expect(get("analog-result").textContent.includes("沒有符合條件"),"empty case");
+  get("analog-low").value="";get("analog-high").value="";get("analog-run").click();
+  expect(get("analog-result").querySelector(".outcomes").children.length===7,"seven analogy outcomes");
+  const firstCase=get("analog-result").querySelector(".lab-list>li").textContent;
+  expect(get("analog-result").textContent.includes("／"+data.rows.length),"full case count");
+  get("analog-result").querySelector(".buttons button:last-child").click();
+  expect(get("analog-result").querySelector(".lab-list>li").textContent!==firstCase,"case list pagination");
+  get("ladder-tab").click();fits();
+  get("calendar-category").value="FOMC";emit(get("calendar-category"),"change");
+  expect(get("calendar-events").textContent.includes("沒有已確認"),"calendar missing source");
+  get("calendar-category").value="";emit(get("calendar-category"),"change");
+  expect(get("calendar-events").textContent.includes("行憲紀念日"),"confirmed calendar item");
+  expect(data.runtime.formal_samples===0,"formal status unchanged");
+  expect(get("product-data").textContent===sealed,"sandbox never alters embedded evidence");
   expect(performance.getEntriesByType("resource").every(r=>!/^https?:/.test(r.name)),"unexpected HTTP");
-  return {width:innerWidth, sessions:data.rows.length, cells:data.comparison.length, signals:15, horizons:7, extension:data.extensions.length, chipSync:true};
+  return {width:innerWidth, sessions:data.rows.length, cells:data.comparison.length, signals:15, horizons:7, extension:data.extensions.length, chipSync:true, lab:true, calendar:true};
 })()

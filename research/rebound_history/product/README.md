@@ -1,8 +1,8 @@
-# 台股反彈地圖 Product R2
+# 台股反彈地圖 Product R3
 
 ## 操作
 
-使用私人交付頁下載 `REBOUND-MAP-PRODUCT-R2.html` 後，以支援本機檔案的瀏覽器開啟。單一 HTML 包含圖表、封存資料及驗證頁，無外部 CDN 或網路資料連線。檔案內含私人資料，請留在授權的私人目錄。
+使用私人交付頁下載 `REBOUND-MAP-PRODUCT-R3.html` 後，以支援本機檔案的瀏覽器開啟。單一 HTML 包含圖表、封存資料及驗證頁，無外部 CDN 或網路資料連線。檔案內含私人資料，請留在授權的私人目錄。
 
 - 市場總覽分列已封存的最新市場資訊、完整研究原決策／晚到修訂，以及隔離驗算。
 - 歷史地圖提供全期、一年、近三月和自訂交易日範圍。拖動圖表、雙指縮放或用方向及縮放按鈕調整範圍。點按圖面、拖曳日期滑桿或選擇回檔區間查詢。多選訊號的圓點採聯集，同日只畫一點。
@@ -16,7 +16,8 @@
 
 ```sh
 python3 -B research/rebound_history/product/render.py \
-  "$PRODUCT_ORIGINAL" "$PRODUCT_ORIGINAL_SHA256" "$PRIVATE_HTML" --audit "$PRIVATE_AUDIT"
+  "$PRODUCT_ORIGINAL" "$PRODUCT_ORIGINAL_SHA256" "$PRIVATE_HTML" --audit "$PRIVATE_AUDIT" \
+  --r2 "$PRODUCT_R2" --r2-sha256 "$PRODUCT_R2_SHA256"
 PRODUCT_ORIGINAL="$PRODUCT_ORIGINAL" PRODUCT_ORIGINAL_SHA256="$PRODUCT_ORIGINAL_SHA256" \
   python3 -B -W error -m unittest discover -s research/rebound_history/product -p 'test_product.py' -v
 ```
@@ -41,3 +42,16 @@ PRODUCT_ORIGINAL="$PRODUCT_ORIGINAL" PRODUCT_ORIGINAL_SHA256="$PRODUCT_ORIGINAL_
 期貨僅取 TAIFEX TXF 外資及陸資未平倉欄，淨部位定義為空方減多方。正值為淨空，負值為淨多。單日及五日為期末減期初，前 60 日最高及最低排除當日，差額為當日淨空減前 60 日最高。這些窗口要求每一交易日可得，缺件標 UNKNOWN。研究期訊號保留凍結狀態。11/30 淨空創高僅顯示已核對的隔離組件，後續市場資料不加入績效樣本。
 
 外資現貨欄預留 `foreign_net_100m`。目前整段資料為空，接入須先核准一致的市場範圍及口徑。
+
+## R3 價位、情境與日曆
+
+「價位與情境」可輸入有封存收盤的參考日期。預設只用假設收盤。進階欄為實際單位的純假設資料，不自動代入前一天。改選日期清除進階輸入。前一筆是同一連續區間的前一交易日。固定與滾動價位、點數與百分比距離均依該頁標示的基準。價格算式沿用凍結引擎的浮點數比較，顯示值四捨五入，名目門檻附近以未四捨五入的比較結果為準。
+
+- 滾動均線以假設收盤與前 n−1 個連續收盤更新。20 日高點採當日假設最高與前 19 日實際最高的最大值。
+- KD 用已封存開頭的遞迴 K/D，結合假設高低收及前 8 日高低更新。缺 OHLC 或種子維持 UNKNOWN。
+- 情境 A 是回檔 7% 至未達 10%，且收盤不低於 MA120。B 是回檔至少 10%，且兩項融資降幅至少一項成立。C 是日漲且收盤不低於 MA20。D 是日跌且收盤低於 MA20。這些描述性條件可重疊。
+- 類似案例以凍結五年區間、事件當日可知的回檔、位置、原訊號、五日融資及 TXF 欄位篩選。自訂區間含邊界，無模糊容差或自動放寬。期後資料只供算報酬。相交數表示有效事件起日不晚於之前有效窗口最晚退出日。各期最大不利為有效樣本中最低的原研究 MAE。
+- 事件日曆以封存官方日期與來源狀態為準。TWSE 交易日來自封存行情並對照年曆，具名休市來自官方年曆及公告。未來一般工作日、未提供的時刻及未取得官方原件的事件不預填。官方時間換算採事件時區及 Asia/Taipei。日期式事件保留時間未知。
+- 試算狀態為 SIMULATION_ONLY，存於頁面記憶體。R2 行情、正式研究及績效資料唯讀。
+
+相關測試：`node --test research/rebound_history/product/test_simulation.cjs`。指定上述四個同名環境變數後，可用 `python3 -B -W error -m unittest discover -s research/rebound_history/product -p test_lab.py -v` 比對凍結引擎及 R2 原件。

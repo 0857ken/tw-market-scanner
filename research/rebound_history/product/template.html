@@ -8,11 +8,12 @@
 <style>/*STYLES*/</style>
 </head>
 <body>
-<header class="top"><div class="wrap shell"><a href="#overview" class="brand"><span class="mark">⌁</span> 台股反彈地圖</a><nav aria-label="頁面導覽"><a href="#overview">市場總覽</a><a href="#map">歷史地圖</a><a href="#chips">籌碼分析</a><a href="#performance">訊號績效</a><a href="#verification">研究驗證</a></nav></div></header>
+<header class="top"><div class="wrap shell"><a href="#overview" class="brand"><span class="mark">⌁</span> 台股反彈地圖</a><nav aria-label="頁面導覽"><a href="#overview">市場總覽</a><a href="#map">歷史地圖</a><a href="#chips">籌碼分析</a><a href="#performance">訊號績效</a><a href="#lab">價位與情境</a><a href="#calendar">事件日曆</a><a href="#verification">研究驗證</a></nav></div></header>
 <main class="wrap">
 <section id="overview">
   <div class="heading"><div><h1>市場總覽</h1><p>加權股價指數與私人研究觀察</p></div><span class="pill">離線觀察</span></div>
   <div id="market-status" class="market-status"></div>
+  <div id="daily-summary" class="panel"></div>
   <div class="panel">
     <div class="heading inside"><div><h2>最新完整研究觀察</h2><p id="observation-date"></p></div><label>觀察版本 <select id="observation"></select></label></div>
     <div id="metrics" class="metrics"></div><div id="current-signals"></div>
@@ -68,6 +69,54 @@
     <h3>訊號 × 持有期</h3><p class="muted">各格為有效到期事件的上漲比例。點選可查看樣本、報酬與 Holm 校正。</p><div id="heatmap"></div>
     <h3>訊號事件日期</h3><div id="event-list"></div>
   </div>
+</section>
+<section id="lab">
+  <div class="heading"><div><h2>價位與情境</h2><p>用封存交易日作為參考，試算一個假設交易日。</p></div></div>
+  <div class="lab-tabs buttons" role="tablist" aria-label="價位分析">
+    <button type="button" role="tab" aria-controls="ladder-panel" aria-selected="true" id="ladder-tab">動態價位梯</button>
+    <button type="button" role="tab" aria-controls="scenario-panel" aria-selected="false" id="scenario-tab">情境劇本</button>
+    <button type="button" role="tab" aria-controls="analog-panel" aria-selected="false" id="analog-tab">歷史類似案例</button>
+  </div>
+  <div id="lab-context" class="panel">
+    <h3>假設輸入 <small>SIMULATION_ONLY</small></h3>
+    <div class="lab-form">
+      <label>參考交易日<input id="lab-date" type="date"></label>
+      <label>假設下一交易日收盤<input id="lab-close" type="text" inputmode="decimal" placeholder="指數點"></label>
+    </div>
+    <label class="lab-slider">拖曳調整假設收盤<input id="lab-slider" type="range" aria-label="假設收盤滑桿" step="0.01"></label>
+    <details><summary>進階假設</summary><div class="lab-form" id="lab-advanced"></div></details>
+    <p id="lab-error" role="status"></p>
+    <p id="lab-date-context" class="muted"></p>
+  </div>
+  <div id="ladder-panel" role="tabpanel" aria-labelledby="ladder-tab" class="panel">
+    <div id="ladder"></div>
+    <details open><summary>15 項凍結訊號試算</summary><div id="lab-signals"></div></details>
+  </div>
+  <div id="scenario-panel" role="tabpanel" aria-labelledby="scenario-tab" class="panel" hidden>
+    <p>四種情境可重疊，條件缺資料時可同時無法判定。</p><div id="scenario-cards"></div>
+  </div>
+  <div id="analog-panel" role="tabpanel" aria-labelledby="analog-tab" class="panel" hidden>
+    <h3>依事件當日資料篩選</h3>
+    <div class="lab-form">
+      <label>起日<input id="analog-start" type="date"></label><label>迄日<input id="analog-end" type="date"></label>
+      <label>回檔下限 %<input id="analog-low" type="text" inputmode="decimal"></label>
+      <label>回檔上限 %<input id="analog-high" type="text" inputmode="decimal"></label>
+      <label>均線相對位置<select id="analog-ma"></select></label>
+      <label>觸發訊號<select id="analog-signal"></select></label>
+      <label>五日融資變化 ≤ %<input id="analog-margin" type="text" inputmode="decimal"></label>
+      <label>TXF 淨空 ≥ 口<input id="analog-txf" type="text" inputmode="numeric"></label>
+      <label>情境<select id="analog-preset"><option value="">全部</option><option value="A">A 一般回檔</option><option value="B">B 深度去槓桿</option><option value="C">C 反彈修復</option><option value="D">D 反彈失敗或續跌</option></select></label>
+    </div>
+    <div class="buttons"><button type="button" id="analog-run">查詢</button><label>列表報酬 <select id="analog-horizon"></select></label></div>
+    <p class="muted">區間含端點，各條件同時生效。空白代表不限，所需欄位缺件則排除。期後報酬只用於顯示。</p>
+    <div id="analog-result" aria-live="polite"></div>
+  </div>
+</section>
+<section id="calendar">
+  <div class="heading"><div><h2>市場事件日曆</h2><p>封存官方日期與時間</p></div></div>
+  <div class="panel"><div class="lab-form"><label>類別<select id="calendar-category"></select></label>
+  <label>日期篩選<input type="date" id="calendar-date"></label></div>
+  <div id="calendar-events"></div><details><summary>來源與待補項目</summary><div id="calendar-sources"></div></details></div>
 </section>
 <section id="verification">
   <div class="heading"><div><h2>資料與研究驗證</h2><p>SHADOW_OBSERVATION_ONLY · 正式樣本 0</p></div></div>

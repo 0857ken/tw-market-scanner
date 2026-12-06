@@ -60,6 +60,11 @@ try {
       await capture.screenshot({path:path.join(directory,'map-'+width+'.png')});
       await capture.locator('#chips').evaluate(e=>e.scrollIntoView({block:'start'}));
       await capture.screenshot({path:path.join(directory,'chips-'+width+'.png')});
+      await capture.locator('#lab').evaluate(e=>e.scrollIntoView({block:'start'}));
+      await capture.screenshot({path:path.join(directory,'ladder-'+width+'.png')});
+      await capture.locator('#scenario-tab').click();
+      await capture.locator('#scenario-panel').evaluate(e=>e.scrollIntoView({block:'start'}));
+      await capture.screenshot({path:path.join(directory,'scenario-'+width+'.png')});
       await capture.close();
     }
     await page.close();

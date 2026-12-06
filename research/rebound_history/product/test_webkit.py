@@ -3,13 +3,12 @@ import json
 from pathlib import Path
 import sys
 
-import gi
-gi.require_version('Gtk', '3.0')
-gi.require_version('WebKit2', '4.1')
-from gi.repository import GLib, Gtk, WebKit2
-
-
 def main(html):
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('WebKit2', '4.1')
+    from gi.repository import GLib, Gtk, WebKit2
+
     check = Path(__file__).with_name('browser-checks.js').read_text().strip()
     web = WebKit2.WebView()
     web.get_user_content_manager().add_script(WebKit2.UserScript.new(
@@ -64,7 +63,7 @@ def main(html):
     web.connect('load-changed', loaded)
     web.connect('resource-load-started', resource)
     web.load_uri(Path(html).resolve().as_uri())
-    GLib.timeout_add_seconds(25, timeout)
+    GLib.timeout_add_seconds(50, timeout)
     Gtk.main()
     if errors:
         raise SystemExit(errors[0])

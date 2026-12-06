@@ -16,6 +16,7 @@ from zipfile import ZipFile
 ASSETS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ASSETS.parent))
 from evidence_schema import unique_json
+from lab import build_calendar, build_references
 from extensions import (CHIPS, archived_chips, chip_metrics, coverage, extend, read_manifest_sources,
                         recovery_quotes, restricted_price)
 from pit_guard import TZ, as_utc
@@ -204,7 +205,7 @@ def source_archives(raw):
         return runtime, prior, previous
 
 
-def dataset(package, sha):
+def dataset(package, sha, *, r2=None, r2_sha=None):
     raw = private_path(package).read_bytes()
     if digest(raw) != pin(sha):
         raise ValueError('product source package SHA256 mismatch')
@@ -297,6 +298,29 @@ def dataset(package, sha):
                        'margin_isolation': margin_equation,
                        'blocked_price_receipts': blocked_price_receipts}
     history.update(extensions=extensions, chips=chips, extension_audit=extension_audit)
+    history['lab'] = {'references': build_references(inputs, extensions, rules, summary['study_from']),
+                      'calendar': build_calendar(live_sources, [*histories, *extensions], cutoff)}
+    if r2 is not None:
+        old_raw = private_path(r2).read_bytes()
+        if digest(old_raw) != pin(r2_sha):
+            raise ValueError('Product R2 baseline SHA256 mismatch')
+        with archive(old_raw) as old:
+            read_r2 = _nested_reader(old)
+            old_audit = unique_json(read_r2('data-audit.json'))
+            if old_audit['sources']['product_input_sha256'] != input_sha:
+                raise ValueError('R1 source differs from the R2 baseline')
+            marker = b'id="product-data">'
+            html = read_r2('REBOUND-MAP-PRODUCT-R2.html')
+            if html.count(marker) != 1:
+                raise ValueError('R2 payload is ambiguous')
+            baseline = unique_json(html.split(marker, 1)[1].split(b'</script>', 1)[0])
+        legacy = history | {'market': market, 'isolated': isolated, 'observations': last,
+                            'runtime': runtime_context, 'verification_html': verification}
+        for key in ('rows', 'episodes', 'comparison', 'extensions', 'chips', 'extension_audit',
+                    'observations', 'isolated', 'market', 'runtime', 'verification_html'):
+            if json.loads(json.dumps(legacy[key], allow_nan=False)) != baseline[key]:
+                raise ValueError('Product R2 baseline changed: ' + key)
+        history['lab']['r2_sha256'] = r2_sha
     return history | {'market': market, 'isolated': isolated, 'observations': last,
                       'runtime': runtime_context, 'verification_html': verification,
                       'source': {'product_input_sha256': input_sha, 'runtime_sha256': sha, 'history_sha256': digest(historical),
@@ -306,7 +330,8 @@ def dataset(package, sha):
 def render(payload):
     escaped = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).replace('<', '\\u003c')
     return ((ASSETS / 'template.html').read_text().replace('/*STYLES*/', (ASSETS / 'style.css').read_text())
-            .replace('/*APP*/', (ASSETS / 'app.js').read_text()).replace('/*DATA*/', escaped))
+            .replace('/*APP*/', '\n'.join((ASSETS / name).read_text() for name in ('app.js', 'simulation.cjs', 'lab.js')))
+            .replace('/*DATA*/', escaped))
 
 
 def main():
@@ -315,13 +340,17 @@ def main():
     cli.add_argument('sha256')
     cli.add_argument('output', type=Path)
     cli.add_argument('--audit', type=Path)
+    cli.add_argument('--r2', required=True, type=Path)
+    cli.add_argument('--r2-sha256', required=True)
     args = cli.parse_args()
-    data = dataset(args.package, args.sha256)
+    data = dataset(args.package, args.sha256, r2=args.r2, r2_sha=args.r2_sha256)
     with private_path(args.output).open('x', encoding='utf-8') as output:
         output.write(render(data))
     if args.audit:
         audit = {'dates': [data['summary'][k] for k in ('study_from', 'through')], 'sessions': len(data['rows']),
                  'cells': len(data['comparison']), 'sources': data['source'], 'extension': data['extension_audit'],
+                 'lab': {'r2_sha256': data['lab']['r2_sha256'], 'references': len(data['lab']['references']),
+                         'calendar': data['lab']['calendar']},
                  'trigger_dates': {k: [r['date'] for r in data['rows'] if r['states'][i] is True]
                                    for i, k in enumerate(data['labels'])}}
         with private_path(args.audit).open('x', encoding='utf-8') as file:
