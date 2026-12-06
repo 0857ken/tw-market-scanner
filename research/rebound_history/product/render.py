@@ -16,6 +16,8 @@ from zipfile import ZipFile
 ASSETS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ASSETS.parent))
 from evidence_schema import unique_json
+from extensions import (CHIPS, archived_chips, chip_metrics, coverage, extend, read_manifest_sources,
+                        recovery_quotes, restricted_price)
 from pit_guard import TZ, as_utc
 from runtime_sources import acquisition
 from series import frozen
@@ -183,10 +185,32 @@ def market_data(rec, cutoff):
                   'received': [e['recorded_at_utc'] for e in entries]}
 
 
+def source_archives(raw):
+    with archive(raw) as package:
+        member = 'original/REBOUND-PR13-DAILY-RUNTIME-R1.1-20261205.zip'
+        if 'data-audit.json' not in package.namelist():
+            return raw, None, None
+        prior = unique_json(_nested_reader(package)('data-audit.json'))
+        if package.namelist().count(member) != 1 or package.getinfo(member).file_size > 16_000_000:
+            raise ValueError('invalid nested approved runtime archive')
+        runtime = package.read(member)
+        if digest(runtime) != pin(prior['sources']['runtime_sha256']):
+            raise ValueError('embedded Daily Runtime differs from Product R1 audit')
+        html = _nested_reader(package)('REBOUND-MAP-PRODUCT-R1.html')
+        marker = b'id="product-data">'
+        if html.count(marker) != 1:
+            raise ValueError('R1 payload is ambiguous')
+        previous = unique_json(html.split(marker, 1)[1].split(b'</script>', 1)[0])
+        return runtime, prior, previous
+
+
 def dataset(package, sha):
     raw = private_path(package).read_bytes()
     if digest(raw) != pin(sha):
-        raise ValueError('Daily Runtime package SHA256 mismatch')
+        raise ValueError('product source package SHA256 mismatch')
+    input_sha = sha
+    raw, prior, previous = source_archives(raw)
+    sha = digest(raw)
     with (archive(raw) as bundle, TemporaryDirectory(prefix='rebound-product-') as temp):
         runtime = _nested_reader(bundle)
         runtime_context = unique_json(runtime('verification/isolated.json'))
@@ -198,13 +222,28 @@ def dataset(package, sha):
         verification = runtime('verification/isolated.html').decode()
         with archive(runtime('original/REBOUND-PR13-OFFICIAL-SOURCE-RECOVERY-20261203.zip')) as recovery:
             rec = _nested_reader(recovery)
-            market = market_data(rec, as_utc(runtime_context['as_of_utc']))
+            cutoff = as_utc(runtime_context['as_of_utc'])
+            market = market_data(rec, cutoff)
+            recovery_prices = recovery_quotes(rec, cutoff)
             with archive(rec('originals/REBOUND-PR13-POSTCLOSE-20261130.zip')) as post:
-                with archive(_nested_reader(post)('originals/REBOUND-PR13-NEXT-SESSION-PRECLOSE-20261129.zip')) as pre:
+                post_read = _nested_reader(post)
+                post_manifest = unique_json(post_read('runtime-manifest.json'))
+                blocked_price_receipts = {kind: restricted_price(
+                    post_read, 'post30-' + kind, kind, isolated['target_date']) for kind in ('ohlc', 'turnover')}
+                txf_component = unique_json(post_read('audit/txf-component.json'))
+                margin_equation = unique_json(rec('margin-equation.json'))
+                if (txf_component['status'] != 'COMPONENT_ONLY' or margin_equation['selection'] != 'QUARANTINED'
+                        or margin_equation['row_date'] != isolated['target_date']):
+                    raise ValueError('isolated component status changed')
+                isolated_sources = read_manifest_sources(post_read, [
+                    item for item in post_manifest['sources'] if item['member'].startswith('raw/post30-')
+                ], cutoff, 'evidence/')
+                with archive(post_read('originals/REBOUND-PR13-NEXT-SESSION-PRECLOSE-20261129.zip')) as pre:
                     live_bytes = _nested_reader(pre)('REBOUND-PR13-SHADOW-LIVE-E2E-20261129.zip')
             with archive(live_bytes) as live:
                 read = _nested_reader(live)
                 manifest = unique_json(read('live-manifest.json'))
+                live_sources = read_manifest_sources(read, manifest['sources'], cutoff, 'evidence/')
                 historical = pinned_member(read, 'evidence/base/history.zip', manifest['history_sha256'])
                 original = pinned_member(read, 'evidence/base/frozen.zip', manifest['frozen_sha256'])
                 temp = Path(temp)
@@ -226,9 +265,41 @@ def dataset(package, sha):
                     ):
                         raise ValueError('history does not match frozen manifest or official price evidence')
                     history = build_history(inputs, rules, summary, csv_rows(get('results/comparison.csv')))
+                    missing_margin = archived_chips(get, set(hist.namelist()), inputs,
+                        summary['margin_excluded_by_review'], cutoff, unique_json(get('results/source_exclusions.json')))
+                extensions = extend(inputs, live_sources + isolated_sources, recovery_prices, isolated,
+                                    decisions, -int(txf_component['today']['多空未平倉口數淨額']))
+                chip_segment = inputs[-1]['segment']
+                for row in extensions:
+                    row['chip_segment'] = chip_segment
+                    if row['calendar'] == 'UNCONFIRMED':
+                        chip_segment += 1
+                sequence = inputs + extensions
+                chips = {row['date']: {k: row[k] for k in CHIPS} | chip_metrics(sequence, i) |
+                         {'margin_status': missing_margin.get(row['date'], row.get('margin_status',
+                            'AVAILABLE' if row[CHIPS[0]] is not None else 'MISSING_SOURCE'))}
+                         for i, row in enumerate(sequence) if row['date'] >= summary['study_from']}
+    if prior is not None:
+        dates = {k: [r['date'] for r in history['rows'] if r['states'][i] is True]
+                 for i, k in enumerate(history['labels'])}
+        if (dates != prior['trigger_dates'] or len(history['rows']) != prior['sessions'] or
+                len(history['comparison']) != prior['cells']):
+            raise ValueError('historical product contents differ from the R1 audit')
+        immutable = history | {'observations': last, 'isolated': isolated}
+        for key in ('rows', 'episodes', 'comparison', 'observations', 'isolated'):
+            if json.loads(json.dumps(immutable[key], allow_nan=False)) != previous[key]:
+                raise ValueError('approved Product R1 data changed: ' + key)
+    histories = history['rows']
+    extension_audit = {'research': coverage(histories, CHIPS),
+                       'extension': coverage(extensions, (*CHIPS, 'close', 'open', 'turnover')),
+                       'sessions': [{k: r.get(k) for k in ('date', 'price_status', 'observation', 'calendar',
+                           'price_receipts', 'chip_receipts', 'margin_status')} for r in extensions],
+                       'margin_isolation': margin_equation,
+                       'blocked_price_receipts': blocked_price_receipts}
+    history.update(extensions=extensions, chips=chips, extension_audit=extension_audit)
     return history | {'market': market, 'isolated': isolated, 'observations': last,
                       'runtime': runtime_context, 'verification_html': verification,
-                      'source': {'runtime_sha256': sha, 'history_sha256': digest(historical),
+                      'source': {'product_input_sha256': input_sha, 'runtime_sha256': sha, 'history_sha256': digest(historical),
                                  'frozen_sha256': digest(original)}}
 
 
@@ -250,7 +321,7 @@ def main():
         output.write(render(data))
     if args.audit:
         audit = {'dates': [data['summary'][k] for k in ('study_from', 'through')], 'sessions': len(data['rows']),
-                 'cells': len(data['comparison']), 'sources': data['source'],
+                 'cells': len(data['comparison']), 'sources': data['source'], 'extension': data['extension_audit'],
                  'trigger_dates': {k: [r['date'] for r in data['rows'] if r['states'][i] is True]
                                    for i, k in enumerate(data['labels'])}}
         with private_path(args.audit).open('x', encoding='utf-8') as file:

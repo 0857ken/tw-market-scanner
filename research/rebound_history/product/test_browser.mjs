@@ -58,6 +58,8 @@ try {
       await capture.screenshot({path:path.join(directory,'market-'+width+'.png')});
       await capture.locator('#map').evaluate(e=>e.scrollIntoView({block:'start'}));
       await capture.screenshot({path:path.join(directory,'map-'+width+'.png')});
+      await capture.locator('#chips').evaluate(e=>e.scrollIntoView({block:'start'}));
+      await capture.screenshot({path:path.join(directory,'chips-'+width+'.png')});
       await capture.close();
     }
     await page.close();

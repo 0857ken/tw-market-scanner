@@ -1,7 +1,7 @@
 "use strict";
 
 const data = JSON.parse(document.getElementById("product-data").textContent);
-const rows = data.rows, keys = Object.keys(data.labels), days = data.horizons;
+const rows = [...data.rows, ...data.extensions], keys = Object.keys(data.labels), days = data.horizons;
 const $ = id => document.getElementById(id);
 const num = (value, digits = 2) => value == null ? "—" :
   Number(value).toLocaleString("zh-TW", {maximumFractionDigits: digits});
@@ -96,7 +96,7 @@ const layers = {close:["加權指數", "#173b49"], ma20:["MA20", "#258f73"], ma6
 const visible = new Set(Object.keys(layers));
 const active = new Set(keys.map((_, i) => i));
 const bounds = {lo:0, hi:rows.length - 1};
-let selected = bounds.hi, eventFrom = "交易日", hovered = null;
+let selected = data.rows.length-1, eventFrom = "交易日", hovered = null;
 let chartScale;
 
 function indexAt(day, direction) {
@@ -127,16 +127,28 @@ function zoom(factor, anchor = selected) {
   span(lo, lo+next);
 }
 function shift(amount) { span(bounds.lo + amount, bounds.hi + amount, selected + amount); }
+const quoteLabels={LATE_ARCHIVE_OHLC:"已封存完整價量",RECOVERY_OHLC:"候選完整價量",
+  RECOVERY_CLOSE_ONLY:"獨立收盤與成交額",MISSING:"價量缺口",UNCONFIRMED_CALENDAR:"交易日未核實"};
+const observationLabels={COMPLETE_PRIVATE:"完整私人觀察",MARKET_ONLY:"市場行情",ISOLATED:"隔離驗算"};
+function rowState(row,i) {
+  if (row.states) return row.states[i];
+  const state=row.observation_signals?.[keys[i]];
+  return state==="TRUE" ? true : state==="FALSE" ? false : null;
+}
+function rowLabel(row) {
+  return row.observation ? observationLabels[row.observation]+" · "+quoteLabels[row.price_status] : "五年凍結研究";
+}
 function point(index, commit = false) {
   if (commit) {
     selected = index;
     $("cursor").value = index;
     eventDetail();
+    chipDetails(rows[index]);
   }
   const row = rows[index];
   const fields = ["收盤 " + num(row.close), "MA20 " + num(row.ma20), "MA60 " + num(row.ma60),
     "MA120 " + num(row.ma120), "回檔 " + ratio(row.drawdown20)];
-  put($("point"), element("strong", row.date), element("div", fields.join(" · "), "muted"));
+  put($("point"), element("strong", row.date+" · "+rowLabel(row)), element("div", fields.join(" · "), "muted"));
   hovered = index;
   draw();
 }
@@ -153,9 +165,12 @@ function draw() {
   }
   const c = context, left = w < 500 ? 49 : 63, right = w-12, top = 16, bottom = h-27;
   const samples = rows.slice(bounds.lo, bounds.hi+1);
+  const hits=samples.filter(r=>keys.some((_,i)=>active.has(i)&&rowState(r,i)===true)).length;
+  $("filter-title").textContent="篩選訊號 · "+active.size+"／"+keys.length+" · "+num(hits,0)+" 日觸發";
   const values = samples.flatMap(plottedValues);
-  const min = values.length ? Math.min(...values) : Math.min(...samples.map(r => r.close));
-  const max = values.length ? Math.max(...values) : Math.max(...samples.map(r => r.close));
+  const fallback=samples.map(r=>r.close).filter(Number.isFinite);
+  const scale=values.length ? values : fallback.length ? fallback : [0,1];
+  const min=Math.min(...scale), max=Math.max(...scale);
   const pad = Math.max(1, (max-min)*.07);
   const x = i => left + (bounds.hi === bounds.lo ? .5 : (i-bounds.lo)/(bounds.hi-bounds.lo))*(right-left);
   const y = v => bottom-(v-min+pad)/(max-min+2*pad)*(bottom-top);
@@ -168,6 +183,7 @@ function draw() {
     c.beginPath(); c.moveTo(left,y(level)); c.lineTo(right,y(level)); c.stroke();
     c.fillText(num(level,0),left-6,y(level));
   }
+  shadeExtension(c,x,left,right,top,bottom,samples);
   if (visible.has("episodes")) {
     c.fillStyle = "rgba(189,130,43,.17)";
     const half = (right-left)/(2*Math.max(1,bounds.hi-bounds.lo));
@@ -177,23 +193,34 @@ function draw() {
     }
   }
   for (const key of ["close","ma20","ma60","ma120"].filter(key => visible.has(key))) {
-    c.strokeStyle = layers[key][1]; c.lineWidth = key==="close" ? 2 : 1.25;
-    c.beginPath(); let previous = null;
-    samples.forEach((r,j) => {
-      if (r[key] == null) { previous = null; return; }
-      const p = [x(bounds.lo+j), y(r[key])];
-      if (previous !== r.segment) c.moveTo(...p); else c.lineTo(...p);
-      previous = r.segment;
-    });
-    c.stroke();
-    if (samples.length === 1 && samples[0][key] != null) {
-      c.beginPath(); c.arc(x(bounds.lo), y(samples[0][key]), 3, 0, 2*Math.PI); c.stroke();
+    for (const extension of [false,true]) {
+      c.strokeStyle = extension && key==="close" ? "#1d6da2" : layers[key][1];
+      c.lineWidth = key==="close" ? 2 : 1.25;
+      c.setLineDash(extension ? [4,3] : []);
+      c.beginPath(); let previous = null;
+      samples.forEach((r,j) => {
+        if (r[key] == null || (r.price_status==="RECOVERY_CLOSE_ONLY" && key==="close")) { previous = null; return; }
+        const p = [x(bounds.lo+j), y(r[key])];
+        if (Boolean(r.observation)!==extension) {
+          if (bounds.lo+j===data.rows.length-1 && extension) { c.moveTo(...p); previous=r.segment; }
+          return;
+        }
+        if (previous !== r.segment) c.moveTo(...p); else c.lineTo(...p);
+        previous = r.segment;
+      });
+      c.stroke(); c.setLineDash([]);
     }
+    samples.forEach((r,j) => {
+      if (r[key] == null || (samples.length!==1 && (key!=="close" ||
+          (!r.price_status?.startsWith("RECOVERY"))))) return;
+      c.beginPath(); c.arc(x(bounds.lo+j),y(r[key]),3.5,0,2*Math.PI);
+      c.fillStyle="#fff";c.fill();c.strokeStyle=key==="close"?"#1d6da2":layers[key][1];c.stroke();
+    });
   }
   if (visible.has("signals") && active.size) {
     c.fillStyle="#167c70"; c.beginPath();
     samples.forEach((r,j) => {
-      if (!r.states.some((state,i) => state === true && active.has(i))) return;
+      if (r.close==null || !keys.some((_,i) => rowState(r,i) === true && active.has(i))) return;
       const px=x(bounds.lo+j), py=y(r.close);
       c.moveTo(px+2.4,py); c.arc(px,py,2.4,0,2*Math.PI);
     });
@@ -203,6 +230,7 @@ function draw() {
     c.strokeStyle="#49616c"; c.lineWidth=1; c.setLineDash([4,4]); c.beginPath();
     c.moveTo(x(hovered),top); c.lineTo(x(hovered),bottom); c.stroke(); c.setLineDash([]);
   }
+  drawChipPanels(samples);
   c.fillStyle="#45616b"; c.textAlign="left"; c.fillText(samples[0].date,left,bottom+15);
   if (samples.length>1) {
     c.textAlign="right"; c.fillText(samples.at(-1).date,right,bottom+15);
@@ -214,6 +242,16 @@ function draw() {
 }
 function eventDetail() {
   const r = rows[selected];
+  if (r.observation) {
+    const trigger=keys.filter((_,i)=>rowState(r,i)===true).map(k=>data.labels[k]);
+    put($("event"),element("strong",r.date+" · "+rowLabel(r)),
+      metrics([["開盤",num(r.open)],["最高",num(r.high)],["最低",num(r.low)],["收盤",num(r.close)],
+        ["距 20 日高點",ratio(r.drawdown20)],["成交金額",r.turnover==null?"—":num(r.turnover/1e8)+" 億元"]]),
+      r.isolated_close!=null ? element("p","另有隔離轉錄收盤 "+num(r.isolated_close)+"，列於隔離驗算。","unknown") : "",
+      element("p",r.observation_signals ? "完整觀察觸發："+(trigger.join("、")||"無") : "此日沒有核准完整觀察。"),
+      element("p","五年研究持有期績效不適用於這筆後續行情。"));
+    return;
+  }
   const signals = element("ul", null, "rows");
   const stateLabel = state => statusLabels[state == null ? "UNKNOWN" : state ? "TRUE" : "FALSE"];
   keys.forEach((key,i) => signals.append(element("li", data.labels[key] + " · " + stateLabel(r.states[i]) + (r.states[i] === false ? "（該訊號績效不適用）" : ""),
@@ -280,7 +318,7 @@ function release(e, allowSelect) {
   if (!pointers.has(e.pointerId)) return;
   if (allowSelect && !gesture.moved && pointers.size===1) {
     const index = eventIndex(e.clientX);
-    eventFrom = rows[index].states.some((s,i) => s === true && active.has(i)) && visible.has("signals") ? "歷史訊號" : "交易日";
+    eventFrom = keys.some((_,i)=>rowState(rows[index],i)===true && active.has(i)) && visible.has("signals") ? "歷史訊號" : "交易日";
     point(index,true);
   }
   pointers.delete(e.pointerId);
@@ -299,12 +337,12 @@ canvas.addEventListener("wheel",e => {
 new ResizeObserver(draw).observe(canvas);
 
 function mapControls() {
-  $("period").textContent = rows[0].date + " – " + rows.at(-1).date + " · " + num(rows.length,0) + " 個已核對交易日";
+  $("period").textContent = data.rows[0].date + " 至 " + data.rows.at(-1).date + " · 五年研究 " +
+    num(data.rows.length,0) + " 日｜後續封存至 " + rows.at(-1).date;
   for (const control of [$("start"),$("end")]) {
     control.min = rows[0].date; control.max = rows.at(-1).date;
   }
   function filters() {
-    $("filter-title").textContent = "篩選訊號 · " + active.size + "／" + keys.length;
     for (const input of $("map-signals").querySelectorAll("input")) input.checked = active.has(Number(input.value));
     draw();
   }
@@ -312,7 +350,10 @@ function mapControls() {
     const label = element("label"), input = element("input");
     input.type = "checkbox"; input.value = key; input.checked = checked;
     input.addEventListener("change",() => change(input.checked));
-    label.append(input,element("span",name)); parent.append(label);
+    const color=layers[key]?.[1];
+    const caption=element("span",name,color&&parent===$("layers")?"layer-guide":"");
+    if(color&&parent===$("layers")) caption.style.setProperty("--guide",color);
+    label.append(input,caption); parent.append(label);
   }
   for (const [key,[name]] of Object.entries(layers)) {
     checkbox($("layers"),key,name,true,on => { if (on) visible.add(key); else visible.delete(key); draw(); });
@@ -329,7 +370,8 @@ function mapControls() {
     const e=data.episodes[Number($("episodes").value)];
     eventFrom="回檔起始日"; span(e.start-10,e.end+10,e.start);
   };
-  for (const b of $("presets").querySelectorAll("button")) {
+  $("research-range").onclick=() => { eventFrom="交易日"; span(0,data.rows.length-1,data.rows.length-1); };
+  for (const b of $("presets").querySelectorAll("button[data-months]")) {
     b.onclick=() => {
       const months = Number(b.dataset.months), end = new Date(rows.at(-1).date+"T00:00:00Z");
       const monthEnd = new Date(Date.UTC(end.getUTCFullYear(),end.getUTCMonth()-months+1,0)).getUTCDate();
@@ -353,7 +395,150 @@ function mapControls() {
   $("pan-left").onclick=() => shift(-Math.max(1,Math.round((bounds.hi-bounds.lo)/4)));
   $("pan-right").onclick=() => shift(Math.max(1,Math.round((bounds.hi-bounds.lo)/4)));
   $("cursor").oninput=() => { eventFrom="交易日"; point(Number($("cursor").value),true); };
-  filters(); span(0,rows.length-1);
+  filters(); span(0,rows.length-1,data.rows.length-1);
+}
+
+const chipPanels=[
+  {id:"margin",field:"margin_100m",color:"#0a7669",unit:" 億元",signals:["margin_drop_2","margin_drop5_5"]},
+  {id:"txf",field:"foreign_futures_net_short",color:"#6a4cab",unit:" 口",signals:["futures_short_high"]}
+];
+const chipPlots=new Map();
+function shadeExtension(c,x,left,right,top,bottom,samples,price=true) {
+  const half=(right-left)/(2*Math.max(1,bounds.hi-bounds.lo));
+  const separation=data.rows.length;
+  if (bounds.hi>=separation) {
+    const strip=Math.max(left,x(separation)-half);
+    c.fillStyle="rgba(29,109,162,.045)"; c.fillRect(strip,top,right-strip,bottom-top);
+  }
+  if (!price) return;
+  samples.forEach((r,j)=>{
+    if (!r.observation||r.close!=null) return;
+    const middle=x(bounds.lo+j);
+    c.fillStyle="rgba(180,50,49,.20)";
+    c.fillRect(Math.max(left,middle-Math.max(1.5,half)),top,Math.max(2,Math.min(right-middle+half,half*2)),bottom-top);
+  });
+}
+function chipTriggered(row,panel) {
+  if (row.observation==="ISOLATED" && panel.id==="txf") return data.isolated.signals.some(
+    s=>s.key==="futures_short_high" && s.state==="TRUE");
+  return panel.signals.some(key=>rowState(row,keys.indexOf(key))===true);
+}
+function drawChipPanels(samples) {
+  for (const panel of chipPanels) {
+    const plane=$(panel.id+"-chart"), w=plane.clientWidth, h=plane.clientHeight;
+    if (!w||!h) continue;
+    const dpr=Math.min(devicePixelRatio||1,2), c=plane.getContext("2d");
+    if (plane.width!==Math.round(w*dpr)||plane.height!==Math.round(h*dpr)) {
+      plane.width=Math.round(w*dpr);plane.height=Math.round(h*dpr);
+    }
+    const left=w<500?49:63, right=w-12, top=14, bottom=h-24;
+    const x=i=>left+(bounds.hi===bounds.lo?.5:(i-bounds.lo)/(bounds.hi-bounds.lo))*(right-left);
+    chipPlots.set(panel.id,{left,right});
+    const values=samples.map(r=>data.chips[r.date][panel.field]).filter(Number.isFinite);
+    c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
+    c.font="11px system-ui";c.fillStyle="#45616b";c.textBaseline="middle";
+    if (!values.length) {c.textAlign="left";c.fillText("此區間沒有合格資料",left,h/2);continue;}
+    const min=Math.min(...values),max=Math.max(...values),pad=Math.max(1,(max-min)*.09);
+    const y=value=>bottom-(value-min+pad)/(max-min+2*pad)*(bottom-top);
+    shadeExtension(c,x,left,right,top,bottom,samples,false);
+    if (visible.has("episodes")) {
+      const half=(right-left)/(2*Math.max(1,bounds.hi-bounds.lo));
+      c.fillStyle="rgba(189,130,43,.15)";
+      for (const e of data.episodes.filter(e=>e.end>=bounds.lo&&e.start<=bounds.hi)) {
+        const l=Math.max(left,x(e.start)-half);
+        c.fillRect(l,top,Math.max(1,Math.min(right,x(e.end)+half)-l),bottom-top);
+      }
+    }
+    c.textAlign="right";c.fillStyle="#45616b";
+    for (const level of [...new Set([min,(min+max)/2,max,...(min<0&&max>0?[0]:[])])].sort((a,b)=>a-b)) {
+      c.strokeStyle=level===0?"#739699":"#e0ebeb";c.lineWidth=1;
+      c.beginPath();c.moveTo(left,y(level));c.lineTo(right,y(level));c.stroke();c.fillText(num(level,0),left-6,y(level));
+    }
+    c.beginPath();c.strokeStyle=panel.color;c.lineWidth=1.6;
+    let previous=null;
+    samples.forEach((r,j)=>{
+      const value=data.chips[r.date][panel.field];
+      if (value==null) {previous=null;return;}
+      const segment=r.chip_segment??r.segment, p=[x(bounds.lo+j),y(value)];
+      if (segment===previous) c.lineTo(...p); else c.moveTo(...p);
+      previous=segment;
+    });
+    c.stroke();
+    samples.forEach((r,j)=>{
+      const value=data.chips[r.date][panel.field];
+      if (value==null || (!chipTriggered(r,panel)&&samples.length!==1)) return;
+      c.beginPath();c.arc(x(bounds.lo+j),y(value),3,0,2*Math.PI);
+      c.fillStyle=r.observation==="ISOLATED"?"#a5681b":panel.color;c.fill();
+    });
+    if (hovered!=null) {
+      c.strokeStyle="#49616c";c.setLineDash([4,4]);c.beginPath();
+      c.moveTo(x(hovered),top);c.lineTo(x(hovered),bottom);c.stroke();c.setLineDash([]);
+    }
+    c.fillStyle="#45616b";c.textAlign="left";c.fillText(samples[0].date,left,bottom+14);
+    if(samples.length>1){c.textAlign="right";c.fillText(samples.at(-1).date,right,bottom+14);}
+  }
+}
+function shortChange(value,unit) {
+  return value==null ? "UNKNOWN" : (value>0?"+":"")+num(value,5)+unit;
+}
+function chipDetails(row) {
+  const record=data.chips[row.date], margin=record.margin, txf=record.txf;
+  const amount=record.margin_100m, position=record.foreign_futures_net_short;
+  const fchange=h=>txf[h]==null?"UNKNOWN":shortChange(txf[h]," 口");
+  const mchange=h=>margin[h]==null?"UNKNOWN":shortChange(margin[h][0]," 億元")+" · "+ratio(margin[h][1]);
+  const high=h=>margin["high"+h]==null?"UNKNOWN":num(margin["high"+h][0],5)+" 億 · 距高點 "+
+    shortChange(margin["high"+h][1]," 億")+"／"+ratio(margin["high"+h][2]);
+  $("margin-selection").textContent=row.date+" · "+(amount!=null?num(amount,5)+" 億元":
+    record.margin_status==="QUARANTINED_ACCOUNTING_MISMATCH"?"融資等式差 1 仟元，維持隔離":"UNKNOWN · 餘額缺件");
+  $("txf-selection").textContent=row.date+" · "+(position!=null?num(position)+" 口":
+    "UNKNOWN · 部位缺件")+(row.observation==="ISOLATED"?" · 隔離核對部位":"");
+  put($("margin-metrics"),metrics([["單日變化",mchange(1)],["五交易日變化",mchange(5)],
+    ["20 日高點",high(20)],["60 日高點",high(60)]]));
+  put($("txf-metrics"),metrics([["單日變化",fchange(1)],["五交易日變化",fchange(5)],
+    ["前 60 日最高／最低",txf.prior60?num(txf.prior60[0])+"／"+num(txf.prior60[1])+" 口":"UNKNOWN"],
+    ["距前 60 日最高",shortChange(txf.prior60?.[2]," 口")]]));
+}
+function chipControls() {
+  const fields={margin_100m:"市場融資",foreign_futures_net_short:"外資 TXF",foreign_net_100m:"外資現貨",
+    close:"收盤",open:"完整 OHLC",turnover:"成交額"};
+  for (const panel of chipPanels) {
+    const plane=$(panel.id+"-chart"), latest=[...rows].reverse().find(row=>data.chips[row.date][panel.field]!=null);
+    if (latest) {
+      const jump=element("button","查看 "+latest.date);
+      jump.onclick=()=>{
+        const index=indexAt(latest.date,1);
+        eventFrom="交易日";span(index-30,index,index);
+      };
+      const cov=data.extension_audit.research[panel.field];
+      put($(panel.id+"-latest"),"最新可得 "+num(data.chips[latest.date][panel.field],5)+panel.unit+
+        (latest.observation==="ISOLATED"?" · 隔離組件 ":" "),jump,
+        element("small"," 五年涵蓋 "+num(cov.available,0)+"／"+num(cov.total,0)+" 日"));
+    }
+    const select=(event,commit)=>{
+      const plot=chipPlots.get(panel.id);
+      if (!plot) return;
+      const f=(event.clientX-plane.getBoundingClientRect().left-plot.left)/(plot.right-plot.left);
+      const index=Math.round(bounds.lo+Math.max(0,Math.min(1,f))*(bounds.hi-bounds.lo));
+      if (commit) eventFrom=chipTriggered(rows[index],panel)?"籌碼訊號":"交易日";
+      point(index,commit);
+    };
+    plane.addEventListener("pointermove",event=>{if(event.pointerType==="mouse")select(event,false);});
+    plane.addEventListener("pointerleave",()=>point(selected));
+    plane.addEventListener("click",event=>select(event,true));
+    new ResizeObserver(draw).observe(plane);
+  }
+  const audit=data.extension_audit;
+  const c=audit.research.foreign_net_100m;
+  $("cash-status").textContent="尚無符合凍結口徑的合格來源 · 五年研究 "+c.available+"／"+c.total+
+    " 日，後續 "+audit.extension.foreign_net_100m.available+"／"+audit.extension.foreign_net_100m.total+" 日。";
+  const list=element("ul",null,"rows");
+  for (const [label,group] of [["五年研究",audit.research],["後續封存",audit.extension]]) {
+    for (const [field,v] of Object.entries(group)) list.append(element("li",label+" · "+fields[field]+" "+
+      v.available+"／"+v.total+" 日"+(v.first?" · "+v.first+" 至 "+v.last:" · 缺合格來源")));
+  }
+  const details=element("ul",null,"rows");
+  for (const r of rows.slice(data.rows.length)) details.append(element("li",r.date+" · "+rowLabel(r)));
+  put($("extension-audit"),list,details);
 }
 
 const cellBy = new Map(data.comparison.map(c => [c.signal+"/"+c.horizon,c]));
@@ -438,4 +623,4 @@ $("details").addEventListener("toggle",() => {
 for(const [k,label] of [["runtime_sha256","Daily Runtime 驗收包"],["history_sha256","五年歷史封存"],["frozen_sha256","凍結規則封存"]]) {
   $("hashes").append(element("dt",label),element("dd",data.source[k]));
 }
-market(); mapControls(); stats();
+market(); chipControls(); mapControls(); stats();

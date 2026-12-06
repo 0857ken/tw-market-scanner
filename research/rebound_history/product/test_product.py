@@ -1,4 +1,5 @@
 """Boundary tests and optional end-to-end comparison of the accepted originals."""
+from datetime import date
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -111,3 +112,74 @@ class OriginalArchiveTests(unittest.TestCase):
         for obs in self.data['observations']:
             self.assertEqual(obs['date'], self.data['runtime']['research_date'])
         self.assertEqual(sha256(self.path.read_bytes()).hexdigest(), self.pin)
+
+    def test_extension_evidence_and_data_qualification(self):
+        data = self.data
+        ext = {r['date']: r for r in data['extensions']}
+        iso = data['isolated']['target_date']
+        current = data['market']['date']
+        self.assertEqual(ext[iso]['observation'], 'ISOLATED')
+        self.assertIsNone(ext[iso]['close'])
+        self.assertIsNone(ext[iso]['margin_100m'])
+        self.assertIsNotNone(ext[iso]['foreign_futures_net_short'])
+        self.assertEqual(ext[current]['price_status'], 'RECOVERY_CLOSE_ONLY')
+        self.assertTrue(all(ext[current][k] is None for k in ('open', 'high', 'low', 'ma20', 'ma60', 'ma120')))
+        self.assertTrue(all(data['extension_audit']['blocked_price_receipts'][kind]['status'] == 307
+                            for kind in ('ohlc', 'turnover')))
+        self.assertEqual(data['extension_audit']['margin_isolation']['reported_minus_computed_thousands'], -1)
+        self.assertTrue(all(date.fromisoformat(day).weekday() < 5 for day in ext))
+        self.assertEqual(data['extension_audit']['research']['foreign_net_100m']['available'], 0)
+        self.assertTrue(all(r['price_receipts'] for r in ext.values() if r['close'] is not None))
+
+    def test_original_chip_windows_match_direct_calculation(self):
+        data = self.data
+        rows = data['rows'] + data['extensions']
+        seq = data['chips']
+        for i, row in enumerate(rows):
+            value = seq[row['date']]
+            for h in (1, 5):
+                if i < h:
+                    continue  # The renderer also has the preserved pre-study warmup.
+                subjects = [seq[r['date']] for r in rows[i-h:i+1]]
+                txf = [r['foreign_futures_net_short'] for r in subjects]
+                mm = [r['margin_100m'] for r in subjects]
+                self.assertEqual(value['txf'][str(h)], None if None in txf else txf[-1]-txf[0])
+                if None in mm:
+                    self.assertIsNone(value['margin'][str(h)])
+                else:
+                    self.assertAlmostEqual(value['margin'][str(h)][0], mm[-1]-mm[0])
+                    self.assertAlmostEqual(value['margin'][str(h)][1], mm[-1]/mm[0]-1)
+        isolated = rows[-3]['date']
+        self.assertEqual(isolated, data['isolated']['target_date'])
+        self.assertGreater(seq[isolated]['txf']['prior60'][2], 0)
+
+
+class ExtensionTests(unittest.TestCase):
+    def test_window_does_not_cross_a_blank_or_unconfirmed_session(self):
+        from extensions import complete_window
+        rows = [{'segment': 1, 'margin_100m': value} for value in (50, 60, None, 70, 80)]
+        self.assertIsNone(complete_window(rows, 4, 'margin_100m', 3))
+        self.assertEqual(complete_window(rows, 4, 'margin_100m', 1), [70, 80])
+        rows[3]['calendar'] = 'UNCONFIRMED'
+        self.assertIsNone(complete_window(rows, 4, 'margin_100m', 1))
+
+    def test_price_window_reset_and_close_only_does_not_supply_high(self):
+        from extensions import extend_indicators
+        current = {'close': 150, 'high': None}
+        prior = [{'close': 100, 'high': 110} for _ in range(19)]
+        extend_indicators(current, prior)
+        self.assertEqual(current['ma20'], 102.5)
+        self.assertNotIn('drawdown20', current)
+        after_gap = {'close': 175, 'high': 180}
+        extend_indicators(after_gap, [])
+        self.assertNotIn('ma20', after_gap)
+        self.assertNotIn('day_return', after_gap)
+
+    def test_txf_max_uses_sixty_preceding_sessions_excluding_current(self):
+        from extensions import CHIPS, chip_metrics
+        rows = [dict(zip(CHIPS, [i+100, i-20, None], strict=True), segment=0) for i in range(61)]
+        values = chip_metrics(rows, 60)
+        self.assertEqual(values['txf']['prior60'], [39, -20, 1])
+        self.assertEqual(values['txf']['5'], 5)
+        self.assertEqual(values['margin']['high20'], [160, 0, 0])
+        self.assertAlmostEqual(values['margin']['5'][1], 160/155-1)
