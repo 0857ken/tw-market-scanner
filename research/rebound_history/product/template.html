@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-src about:">
+<title>台股反彈地圖</title>
+<style>/*STYLES*/</style>
+</head>
+<body>
+<header class="top"><div class="wrap shell"><a href="#overview" class="brand"><span class="mark">⌁</span> 台股反彈地圖</a><nav aria-label="頁面導覽"><a href="#overview">市場總覽</a><a href="#map">歷史地圖</a><a href="#performance">訊號績效</a><a href="#verification">研究驗證</a></nav></div></header>
+<main class="wrap">
+<section id="overview">
+  <div class="heading"><div><h1>市場總覽</h1><p>加權股價指數與私人研究觀察</p></div><span class="pill">離線觀察</span></div>
+  <div id="market-status" class="market-status"></div>
+  <div class="panel">
+    <div class="heading inside"><div><h2>最新完整研究觀察</h2><p id="observation-date"></p></div><label>觀察版本 <select id="observation"></select></label></div>
+    <div id="metrics" class="metrics"></div><div id="current-signals"></div>
+  </div>
+  <details class="panel isolated"><summary>查看隔離驗算與缺件</summary><div id="isolated"></div></details>
+</section>
+<section id="map">
+  <div class="heading"><div><h2>五年歷史地圖</h2><p id="period"></p></div></div>
+  <div class="panel">
+    <div class="toolbar">
+      <div id="presets" class="buttons" aria-label="圖表期間"><button data-months="0">全期</button><button data-months="12">一年</button><button data-months="3">近三月</button></div>
+      <div class="dates"><label>起日 <input type="date" id="start"></label><label>迄日 <input type="date" id="end"></label><button id="apply-date">套用</button></div>
+    </div>
+    <p id="date-error" role="status"></p>
+    <div id="layers" class="layers" aria-label="圖層"></div>
+    <details class="filters"><summary id="filter-title">篩選訊號</summary><div class="buttons"><button id="all-signals">全選</button><button id="no-signals">清除</button></div><div id="map-signals"></div></details>
+    <div class="chart-head"><strong>加權指數 <small>點</small></strong><div class="buttons"><button id="zoom-in" aria-label="放大">＋</button><button id="zoom-out" aria-label="縮小">−</button><button id="pan-left" aria-label="往前移">←</button><button id="pan-right" aria-label="往後移">→</button></div></div>
+    <div id="point" role="status"></div>
+    <canvas id="chart" aria-label="加權指數歷史走勢。使用下方交易日滑桿可鍵盤查詢。" role="img"></canvas>
+    <label class="cursor-label">查詢交易日 <input id="cursor" type="range" aria-label="查詢交易日"></label>
+    <p class="muted">點選查詢，拖曳移動，雙指縮放。圓點表示符合目前篩選的交易日。陰影從距當日及前 19 個交易日最高價回檔達 7% 起算，至回檔幅度小於 7% 的前一交易日止。此分段僅供描述。</p>
+    <label>回檔區間 <select id="episodes"></select></label>
+  </div>
+  <div class="panel"><h3>交易日與事件詳情</h3><div id="event"></div></div>
+</section>
+<section id="performance">
+  <div class="heading"><div><h2>歷史訊號績效</h2><p>收盤到收盤的描述性結果。訊號與持有期可重疊，正式 PIT 樣本為 0。</p></div></div>
+  <div class="panel">
+    <div class="toolbar"><label>訊號 <select id="stat-signal"></select></label><label>持有期 <select id="horizon"></select></label></div>
+    <div id="stat-summary"></div>
+    <h3>同期間上漲勝率</h3><div id="win-chart"></div>
+    <h3>報酬分布</h3><div id="distribution"></div>
+    <h3>訊號 × 持有期</h3><p class="muted">各格為有效到期事件的上漲比例。點選可查看樣本、報酬與 Holm 校正。</p><div id="heatmap"></div>
+    <h3>訊號事件日期</h3><div id="event-list"></div>
+  </div>
+</section>
+<section id="verification">
+  <div class="heading"><div><h2>資料與研究驗證</h2><p>SHADOW_OBSERVATION_ONLY · 正式樣本 0</p></div></div>
+  <div class="panel"><p>正式 T0、PIT、OOS、獨立保管、新格式實際准入與隔離日完整入帳維持 BLOCKED。</p>
+    <details id="details"><summary>展開原有 Shadow UI 與 Daily Runtime 驗證區</summary><iframe id="verification-frame" title="既有私人版本、收據、暖機、日曆及持有期驗證" sandbox="allow-scripts"></iframe></details>
+    <details><summary>原件摘要</summary><dl id="hashes"></dl></details>
+  </div>
+</section>
+</main>
+<footer class="wrap">本頁為離線研究觀察。歷史上漲比例不代表未來預測機率。</footer>
+<script type="application/json" id="product-data">/*DATA*/</script>
+<script>/*APP*/</script>
+</body>
+</html>
