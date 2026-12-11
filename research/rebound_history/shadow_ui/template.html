@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="color-scheme" content="light">
+<title>台股反彈地圖｜私人觀察室</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<header class="mast">
+  <div class="mast-inner">
+    <div class="identity"><span class="logo" aria-hidden="true">⌁</span><span>台股反彈地圖</span></div>
+    <span class="private-pill">私人觀察 · 離線</span>
+  </div>
+</header>
+<main class="layout">
+  <noscript>啟用 JavaScript 才能在此檔案內切換私人觀察版本與篩選訊號。</noscript>
+  <section aria-labelledby="overview-heading" class="overview">
+    <div class="intro">
+      <div>
+        <h1 id="overview-heading">觀察總覽</h1>
+        <p id="session-summary" class="subtle"></p>
+      </div>
+      <div class="controls">
+        <label for="trading-day">交易日<select id="trading-day"></select></label>
+        <label for="version">觀察版本<select id="version"></select></label>
+      </div>
+    </div>
+    <section class="quality" id="runtime-context" aria-labelledby="runtime-heading" hidden>
+      <h2 id="runtime-heading">每日來源核對</h2>
+      <dl class="timing" id="runtime-timing"></dl>
+      <div id="runtime-warnings" class="alerts"></div>
+      <details class="trace-detail"><summary>報表日期、取得時間與來源狀態</summary>
+        <div id="runtime-sources"></div>
+      </details>
+    </section>
+    <div id="market-metrics" class="metrics" aria-label="市場摘要"></div>
+    <div class="quality" aria-labelledby="quality-heading">
+      <div class="section-line">
+        <div><h2 id="quality-heading">資料狀態</h2><p id="freshness" class="subtle"></p></div>
+        <span id="market-state" class="badge"></span>
+      </div>
+      <dl id="timing" class="timing"></dl>
+      <div id="quality-alerts" class="alerts"></div>
+    </div>
+  </section>
+
+  <div class="content">
+    <section class="panel" aria-labelledby="signal-heading">
+      <div class="section-line">
+        <div><h2 id="signal-heading">凍結訊號</h2><p class="subtle">原始判定與輸入值</p></div>
+      </div>
+      <div id="signal-filters" class="filters" role="group" aria-label="篩選訊號">
+        <button type="button" data-filter="ALL" aria-pressed="true">全部 <b data-count="ALL"></b></button>
+        <button type="button" data-filter="TRUE" aria-pressed="false">觸發 <b data-count="TRUE"></b></button>
+        <button type="button" data-filter="FALSE" aria-pressed="false">未觸發 <b data-count="FALSE"></b></button>
+        <button type="button" data-filter="UNKNOWN" aria-pressed="false">UNKNOWN <b data-count="UNKNOWN"></b></button>
+      </div>
+      <p id="filter-summary" class="visually-hidden" aria-live="polite"></p>
+      <div id="signal-list" class="signal-list"></div>
+    </section>
+
+    <aside class="side">
+      <section class="panel" aria-labelledby="warmup-heading">
+        <h2 id="warmup-heading">120 日暖機</h2>
+        <p class="subtle">可用資料交易日數</p>
+        <ul id="coverage" class="coverage"></ul>
+      </section>
+      <section class="panel" aria-labelledby="formal-heading">
+        <h2 id="formal-heading">正式研究資格</h2>
+        <p class="formal-count"><strong>0</strong> 正式樣本</p>
+        <dl class="eligibility"><div><dt>正式 PIT</dt><dd>BLOCKED</dd></div><div><dt>正式 OOS</dt><dd>BLOCKED</dd></div><div><dt>獨立保管</dt><dd>BLOCKED</dd></div></dl>
+      </section>
+      <section class="panel" aria-labelledby="outcome-heading">
+        <h2 id="outcome-heading">後續結果</h2>
+        <p id="outcome-asof" class="subtle"></p>
+        <ul id="outcomes" class="outcomes"></ul>
+      </section>
+    </aside>
+  </div>
+
+  <section class="panel trace" aria-labelledby="trace-heading">
+    <div class="section-line">
+      <div><h2 id="trace-heading">版本與來源</h2><p id="version-summary" class="subtle"></p></div>
+    </div>
+    <dl id="version-identifiers" class="timing"></dl>
+    <div id="revision-fields"></div>
+    <details class="trace-detail">
+      <summary>原始收據與版本摘要</summary>
+      <div id="source-list"></div>
+    </details>
+    <details id="restriction-detail" class="trace-detail">
+      <summary>HTTP 307 人工審查紀錄 <span id="restriction-count"></span></summary>
+      <div id="restriction-list"></div>
+    </details>
+  </section>
+</main>
+<footer class="footer">SHADOW_OBSERVATION_ONLY · 台北時間</footer>
+<script type="application/json" id="shadow-data">{{DATA}}</script>
+<script>{{JS}}</script>
+</body>
+</html>
