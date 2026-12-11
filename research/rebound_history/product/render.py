@@ -330,7 +330,7 @@ def dataset(package, sha, *, r2=None, r2_sha=None):
 def render(payload):
     escaped = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).replace('<', '\\u003c')
     return ((ASSETS / 'template.html').read_text().replace('/*STYLES*/', (ASSETS / 'style.css').read_text())
-            .replace('/*APP*/', '\n'.join((ASSETS / name).read_text() for name in ('app.js', 'simulation.cjs', 'lab.js')))
+            .replace('/*APP*/', '\n'.join((ASSETS / name).read_text() for name in ('app.js', 'simulation.cjs', 'lab.js', 'daily_view.js')))
             .replace('/*DATA*/', escaped))
 
 

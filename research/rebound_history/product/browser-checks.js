@@ -59,10 +59,16 @@
   expect(get("end").value===data.rows.at(-1).date,"frozen history preset");
   const only=data.market.date, iso=data.isolated.target_date;
   get("start").value=iso;get("end").value=only;get("apply-date").click();
-  expect(get("event").textContent.includes("獨立收盤"),"close-only qualification");
+  expect(get("event").textContent.includes(data.daily?"候選完整價量":"獨立收盤"),"date qualification");
+  if(data.daily){
+    expect(get("daily-candidate").textContent.includes("完整研究 "+data.daily.research_date),"dual version dates");
+    expect(get("daily-candidate").textContent.includes("口徑 UNVERIFIED"),"turnover scope independent");
+    expect(data.daily.event_days.length===60,"daily calendar coverage");
+    expect(get("daily-candidate").textContent.includes("KD 第 1441 日"),"KD continuation");
+  }
   get("cursor").value=data.rows.length+data.extensions.findIndex(r=>r.date===iso);
   emit(get("cursor"),"input");
-  expect(get("event").textContent.includes("價量缺口"),"price gap qualification");
+  expect(get("event").textContent.includes(data.daily?"候選完整價量":"價量缺口"),"price qualification");
   expect(get("txf-selection").textContent.includes(iso)&&get("txf-selection").textContent.includes("隔離"),"TXF date sync");
   expect(get("margin-selection").textContent.includes("差 1 仟元"),"market margin quarantine");
   expect(get("cash-status").textContent.includes("0／"),"cash coverage unavailable");
@@ -102,7 +108,7 @@
   expect(get("analog-result").querySelector(".lab-list>li").textContent!==firstCase,"case list pagination");
   get("ladder-tab").click();fits();
   get("calendar-category").value="FOMC";emit(get("calendar-category"),"change");
-  expect(get("calendar-events").textContent.includes("沒有已確認"),"calendar missing source");
+  expect(get("calendar-events").textContent.includes(data.daily?"暫定":"沒有已確認"),"calendar status");
   get("calendar-category").value="";emit(get("calendar-category"),"change");
   expect(get("calendar-events").textContent.includes("行憲紀念日"),"confirmed calendar item");
   expect(data.runtime.formal_samples===0,"formal status unchanged");

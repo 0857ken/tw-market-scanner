@@ -53,7 +53,7 @@ function market() {
   const m = data.market;
   put($("market-status"), element("h2", "最新封存市場資訊 · " + m.date),
     element("div", num(m.close) + "  " + ratio(m.day_return), "market-number"),
-    element("p", "成交金額 " + num(m.amount / 1e8) + " 億元 · TWSE 兩份報表收盤核對"),
+    element("p", m.amount==null ? "成交額 UNKNOWN · 價格先到" : "成交金額 " + num(m.amount / 1e8) + " 億元 · TWSE 兩份報表收盤核對"),
     element("p", "取得時間 " + m.received.map(time).join("、") + " · 市場資訊"));
   const variants = data.observations;
   for (const [i, version] of variants.entries()) {
@@ -128,7 +128,7 @@ function zoom(factor, anchor = selected) {
 }
 function shift(amount) { span(bounds.lo + amount, bounds.hi + amount, selected + amount); }
 const quoteLabels={LATE_ARCHIVE_OHLC:"已封存完整價量",RECOVERY_OHLC:"候選完整價量",
-  RECOVERY_CLOSE_ONLY:"獨立收盤與成交額",MISSING:"價量缺口",UNCONFIRMED_CALENDAR:"交易日未核實"};
+  RECOVERY_CLOSE_ONLY:"獨立收盤與成交額",CANDIDATE_OHLC:"候選完整價量",CANDIDATE_PRICE_ONLY:"候選價量缺件",MISSING:"價量缺口",UNCONFIRMED_CALENDAR:"交易日未核實"};
 const observationLabels={COMPLETE_PRIVATE:"完整私人觀察",MARKET_ONLY:"市場行情",ISOLATED:"隔離驗算"};
 function rowState(row,i) {
   if (row.states) return row.states[i];

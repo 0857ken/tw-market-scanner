@@ -37,27 +37,10 @@
     labInputs[key]=input;label.append(input);$("lab-advanced").append(label);
   }
 
-  function levels(ref,result) {
-    const items=[
-      ["參考日收盤",ref.close,"歷史固定"],
-      ["前一筆最高",ref.previous?.high,"歷史固定"],["前一筆最低",ref.previous?.low,"歷史固定"],
-      ["20 日最高",ref.range20?.[0],"歷史固定"],["20 日最低",ref.range20?.[1],"歷史固定"],
-      ["固定高點回檔 7%",ref.range20?ref.range20[0]*.93:null,"歷史固定"],
-      ["固定高點回檔 10%",ref.range20?ref.range20[0]*.90:null,"歷史固定"],
-      ["日跌 3% 門檻",ref.close*.97,"相對參考日收盤"],
-      ["假設回檔 7% 門檻",result.high20==null?null:result.high20*.93,"假設滾動 20 日高"],
-      ["假設回檔 10% 門檻",result.high20==null?null:result.high20*.90,"假設滾動 20 日高"]
-    ];
-    for(const n of [20,60,120]) {
-      items.push(["MA"+n,ref.fixed_ma[n],"歷史固定"]);
-      items.push(["MA"+n,result.ma[n],"假設重新計算"]);
-    }
-    return items.sort((a,b)=>(b[1]??-Infinity)-(a[1]??-Infinity));
-  }
   function ladder(ref,result) {
     const header=element("div",null,"ladder-row");
     for(const caption of ["參考位","指數點","假設價距離"])header.append(element("span",caption));
-    const entries=levels(ref,result).map(([name,value,kind])=>{
+    const entries=tools.levels(ref,result).map(([name,value,kind])=>{
       const row=element("div",null,"ladder-row");
       const title=element("span",name);title.append(element("small",kind));
       const gap=value==null||result.close==null?null:result.close-value;
@@ -232,7 +215,9 @@
     for(const event of filtered) {
       const item=element("li");
       const dateLabel=event.taipei?time(event.taipei):event.source_date+" · 時間未提供";
-      const type=event.date_status==="OBSERVED_SESSION"?"封存交易日":event.date_status==="OFFICIAL_DATE"?"官方確認日期":"官方確認時間";
+      const type={OBSERVED_SESSION:"封存交易日",OFFICIAL_DATE:"官方確認日期",OFFICIAL_TIME:"官方確認時間",
+        UNVERIFIED:"官方網頁文字，缺原件",TENTATIVE:"暫定"}[event.date_status];
+      if(event.source_restricted)item.append(element("div","來源限制 · 失敗回應只證明存取狀態","unknown"));
       item.append(element("strong",dateLabel+" · "+event.title),element("div",type+" · "+event.timezone+
         " · 公布／更新 "+(event.published_at?time(event.published_at):"未提供")+
         " · 取得 "+(event.retrieved_at?time(event.retrieved_at):"未提供"),"muted"));
@@ -244,7 +229,7 @@
   const latest=data.observations.at(-1), q=latest.quote, m=data.market;
   const chipDay=field=>[...rows].reverse().find(r=>data.chips[r.date][field]!=null);
   const margin=chipDay("margin_100m"),txf=chipDay("foreign_futures_net_short");
-  const next=eventCalendar.entries.find(e=>e.date_status!=="OBSERVED_SESSION"&&e.source_date>=asOf);
+  const next=eventCalendar.entries.find(e=>["OFFICIAL_DATE","OFFICIAL_TIME"].includes(e.date_status)&&e.source_date>=asOf);
   const location=[20,60,120].map(n=>q["ma"+n]==null?"MA"+n+" UNKNOWN":
     (q.close>=q["ma"+n]?"位於或高於 ":"低於 ")+"MA"+n).join("、");
   const actual=latest.signals.filter(s=>s.state==="TRUE").map(s=>s.label);
@@ -256,7 +241,7 @@
     element("p",(margin?margin.date+" 融資 "+num(data.chips[margin.date].margin_100m)+" 億元":"融資缺件")+" · "+
       (txf?txf.date+" TXF 淨空 "+num(data.chips[txf.date].foreign_futures_net_short)+" 口"+
         (txf.observation==="ISOLATED"?"（隔離組件）":""):"TXF 缺件")),
-    element("p",latest.date+" 可觀察價位 MA20 "+num(q.ma20)+" 點 · "+m.date+" 僅有收盤與成交額。"),
+    element("p",latest.date+" 可觀察價位 MA20 "+num(q.ma20)+" 點 · "+m.date+(data.daily?" 為候選市場資訊。":" 僅有收盤與成交額。")),
     element("p","仍缺合格外資現貨。"+(next?"近期已確認："+next.source_date+" "+next.title+"。":"無近期已確認封存事件。")),
     guide);
 })();
