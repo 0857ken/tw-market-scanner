@@ -282,7 +282,7 @@ def update(store, baseline_pin, capture, plan_path, plan_pin, expected_previous,
             _immutable(store/'receipts'/item['receipt_sha256'],{'response.body':raw,'receipt.json':receipt})
         rows=market_rows(cap,plan,{'date':seed['as_of_date']})
         calculations=compute_candidate(seed,rows)
-        calendar=events(cap)
+        calendar=events(cap, rows)
         event_pin=write_object(store,'events',calendar)
         night_data=night(cap)
         prior=[]

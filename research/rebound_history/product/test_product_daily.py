@@ -1,8 +1,10 @@
 """Product-layer failures and approved real-source replay."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import date, timedelta
 import os
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -10,7 +12,7 @@ from unittest.mock import patch
 
 import product_daily as daily
 import daily_runtime
-from daily_sources import Capture, session_dates
+from daily_sources import Capture, events, night, night_session, session_dates
 from render import digest
 from pit_guard import as_utc
 
@@ -117,6 +119,10 @@ class OriginalReplayTests(unittest.TestCase):
         self.assertEqual((research['research_rows'],research['cells'],research['formal_samples']),(1211,105,0))
         events=self.manifest(late1,'event_manifest.json')
         self.assertEqual((len(events['entries']),len(events['days'])),(19,60))
+        expected_statuses = {'OFFICIAL_TIME':4,'OFFICIAL_DATE':9,'UNVERIFIED':5,'TENTATIVE':1}
+        self.assertEqual({state:sum(e['date_status']==state for e in events['entries'])
+                          for state in expected_statuses}, expected_statuses)
+        self.assertTrue(all(e['source_locator'] for e in events['entries'] if e['evidence']=='OFFICIAL_ORIGINAL'))
         self.assertTrue(all(e['date_status'] in ('TENTATIVE','UNVERIFIED') for e in events['entries']
                             if e['source_restricted']))
         self.assertIsNone(daily._read_pointer(self.store/'runtime-evidence'))
@@ -164,3 +170,95 @@ class OriginalReplayTests(unittest.TestCase):
             daily.sealed(self.capture/'raw'/'TXFPM.body','0'*64)
         with self.assertRaisesRegex(ValueError,'digest mismatch'):
             daily.update(self.store,self.baseline,self.capture,plan,'0'*64,None)
+
+    def repin(self, root, filename, data):
+        encoded = daily.canonical(data)
+        (root/filename).write_bytes(encoded)
+        sums = root/'SHA256SUMS'
+        entries = dict(line.split('  ',1)[::-1] for line in sums.read_text().splitlines())
+        entries[filename] = digest(encoded)
+        sums.write_text(''.join(f'{sha}  {name}\n' for name,sha in entries.items()))
+        daily.verify_capture(root,digest(sums.read_bytes()))
+        as_of = daily.jsonfile(root/'plan-evening.json')['as_of_utc']
+        return Capture(root,as_utc(as_of))
+
+    def test_resealed_event_claims_require_real_rows_and_derived_holidays(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)/'copy'
+            copytree(self.capture,root)
+            original = daily.jsonfile(root/'calendar-60d.json')
+            for label, changes in (
+                ('wrong event', {'title':'合成事件'}),
+                ('wrong date', {'source_date':'2026-12-11','taipei':'2026-12-11T21:30:00+08:00'}),
+                ('wrong time', {'source_local_time':'09:30','taipei':'2026-12-10T22:30:00+08:00'}),
+                ('wrong timezone', {'timezone':'America/Chicago','source_local_time':'07:30'}),
+                ('missing title in source', {'title':'美國消費者物價指數（April 2040）'}),
+                ('missing published time', {'source_local_time':None,'taipei':None}),
+                ('same instant but wrong seconds', {'taipei':'2026-12-10T21:30:10+08:00'}),
+            ):
+                with self.subTest(label=label):
+                    changed = deepcopy(original)
+                    changed['events'][0].update(changes)
+                    cap = self.repin(root,'calendar-60d.json',changed)
+                    result = events(cap)['entries'][0]
+                    self.assertEqual(result['date_status'],'UNVERIFIED')
+                    self.assertIsNone(result['taipei'])
+                    self.assertIsNone(result['source_locator'])
+
+            changed = deepcopy(original)
+            changed['events'][0].update(title='合成事件', source_date='2026-12-11',
+                                       source_local_time='10:30', taipei='2026-12-11T23:30:00+08:00')
+            changed['events'][2]['primary_content_archived'] = True
+            holiday = next(e for e in changed['events'] if e['title']=='行憲紀念日')
+            holiday['source_date'] = '2026-12-24'
+            fake_closed = next(d for d in changed['taiwan_sessions'] if d['date']=='2026-12-24')
+            fake_closed.update(status='CONFIRMED',session='CLOSED',reason='行憲紀念日')
+            cap = self.repin(root,'calendar-60d.json',changed)
+            result = events(cap)
+            named = {e['title']:e for e in result['entries']}
+            self.assertEqual(named['合成事件']['date_status'],'UNVERIFIED')
+            self.assertEqual(named['行憲紀念日']['date_status'],'UNVERIFIED')
+            self.assertEqual(result['entries'][2]['evidence'],'SOURCE_RESTRICTED')
+            days = {d['date']:d for d in result['days']}
+            self.assertEqual(days['2026-12-24']['session'],'EXPECTED_SESSION')
+            self.assertEqual(days['2026-12-25']['session'],'CLOSED')
+
+    def test_resealed_night_rejects_mutated_dates_slots_and_contracts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)/'copy'
+            copytree(self.capture,root)
+            original = daily.jsonfile(root/'night-rows.json')
+            early = Capture(root,as_utc(daily.jsonfile(root/'plan.json')['as_of_utc']))
+            self.assertEqual(night(early),{'qualification':'UNVERIFIED','rows':[]})
+            cap = self.repin(root,'night-rows.json',original)
+            self.assertEqual(night(cap)['belongs_to'],'2026-12-10')
+            self.assertEqual(night(cap)['trade_session'],
+                             '2026-12-09T15:00:00+08:00/2026-12-10T05:00:00+08:00')
+            for changes in (
+                {'belongs_to':'2027-01-04','trade_session':'2027-01-01T15:00:00+08:00/2027-01-02T05:00:00+08:00'},
+                {'belongs_to':'2026-12-09'},
+                {'trade_session':'2026-12-10T08:45:00+08:00/2026-12-10T13:45:00+08:00'},
+                {'rows':[['TX','202702',*original['rows'][0][2:]]]},
+            ):
+                with self.subTest(changes=changes):
+                    cap = self.repin(root,'night-rows.json',original | changes)
+                    self.assertEqual(night(cap),{'qualification':'UNVERIFIED','rows':[]})
+
+    def test_night_header_crosses_weekend_and_holiday_but_rejects_day_session(self):
+        # Synthetic header using the real format; only rule and annual calendar come from the archive.
+        cap = Capture(self.capture,as_utc(daily.jsonfile(self.capture/'plan-evening.json')['as_of_utc']))
+        raw, _, _ = cap.read('night')
+        rule, _, _ = cap.read('nightRule')
+        report = raw.decode().replace('2026/12/10','2027/01/04').replace('2026/12/09','2026/12/31')
+        rule = rule.decode()
+        finished = as_utc('2027-01-01T05:01:00+08:00')
+        self.assertEqual(night_session(cap,report,rule,finished),
+                         ('2027-01-04','2026-12-31T15:00:00+08:00/2027-01-01T05:00:00+08:00'))
+        for invalid in (report.replace('2027/01/04','2027/01/01'),
+                        report.replace('2027/01/04','2027/01/05'),
+                        report.replace('2026/12/31','2027/01/02'),
+                        report.replace('盤後交易時段行情表','一般交易時段行情表')):
+            with self.assertRaises(ValueError):
+                night_session(cap,invalid,rule,finished)
+        with self.assertRaisesRegex(ValueError,'before the historical session ended'):
+            night_session(cap,report,rule,as_utc('2027-01-01T04:59:00+08:00'))

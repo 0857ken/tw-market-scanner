@@ -64,6 +64,11 @@
     expect(get("daily-candidate").textContent.includes("完整研究 "+data.daily.research_date),"dual version dates");
     expect(get("daily-candidate").textContent.includes("口徑 UNVERIFIED"),"turnover scope independent");
     expect(data.daily.event_days.length===60,"daily calendar coverage");
+    const night=get("daily-candidate").nextElementSibling;
+    expect(night.textContent.includes("2026-12-10 歸屬交易日") &&
+      night.textContent.includes("TX 202612") && night.textContent.includes("歷史時段資料"),"bound historical night");
+    expect(data.lab.calendar.entries.filter(e=>e.category==="TXF").every(e=>e.date_status==="UNVERIFIED"),
+      "PDF events remain unverified");
     expect(get("daily-candidate").textContent.includes("KD 第 1441 日"),"KD continuation");
   }
   get("cursor").value=data.rows.length+data.extensions.findIndex(r=>r.date===iso);

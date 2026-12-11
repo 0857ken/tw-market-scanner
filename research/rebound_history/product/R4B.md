@@ -28,3 +28,11 @@ python3 -B research/rebound_history/product/product_daily.py rollback "$STORE" "
 `private-hosting/` 的 Worker 對所有請求先驗 Cloudflare Access 簽章、issuer、audience、時效及允許身分，只有受保護的單一 HTML 路由有內容。匿名、失效或無設定時回 403。入口關閉 workers.dev 及版本預覽。配置供本機驗收，雲端實際資料與金額閘門未開啟。驗收的合成金鑰僅在測試程序記憶體產生。執行 `node --test research/rebound_history/product/private-hosting/test_worker.mjs` 回測拒絕路徑。
 
 R4-C 前置操作集中於私人 ZIP 的 `R4-C-CHECKLIST.md`。
+
+## R4-B.1 事件與夜盤證據
+
+具名事件的確認狀態來自官方原件的欄位比對。TWSE 使用年度休市表的日期及名稱。BLS 對照發布表的參考月份、日期及美東時刻，再核對台北時間。Nintendo 僅採認 IR 行事曆的財報名稱及日本日期。TAIFEX 結算 PDF 尚缺可重播的定位與覆核紀錄，維持 `UNVERIFIED`。限制回應只證明存取狀態。正式公布／更新時間缺可對照欄位時留空。
+
+夜盤須核對 TAIFEX 報表標頭的商品、時段、開盤日及歸屬交易日，原表中的契約列，以及原始取得時間與當時可用的官方規則。已核對的年度日曆也必須與次一交易日歸屬相符。證據缺件或不一致時，只顯示 `UNVERIFIED`。R4-A 重播的早版缺時段規則原件，晚版可確認該段歷史夜盤。
+
+R4-B.1 驗收使用新的私人暫存 store 自原件重播，保留 R4-B 的 store 與版本原樣。既有 `CURRENT` 上的同截止版本受原有過期版本規則保護。

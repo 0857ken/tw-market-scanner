@@ -50,12 +50,17 @@
 
   const n=daily.night;
   const historical=element("details",null,"panel");
-  const href=element("a","TAIFEX 盤後報表");href.href=n.source;href.rel="noreferrer";
-  historical.append(element("summary","歷史夜盤 · "+n.belongs_to+" 歸屬交易日"),
-    element("p",n.trade_session+" · 取得 "+time(n.received_at)),
-    element("p","歷史時段資料。最後一筆精確時間及行情傳輸延遲 UNKNOWN。"),href);
-  for(const r of n.rows) historical.append(element("p",r[0]+" "+r[1]+" · 開 "+r[2]+" · 高 "+r[3]+
-    " · 低 "+r[4]+" · 最後 "+r[5]+" · 量 "+r[8]+" 口"));
+  if(n.qualification==="HISTORICAL_SESSION_ONLY") {
+    const href=element("a","TAIFEX 盤後報表");href.href=n.source;href.rel="noreferrer";
+    historical.append(element("summary","歷史夜盤 · "+n.belongs_to+" 歸屬交易日"),
+      element("p",n.trade_session+" · 取得 "+time(n.received_at)),
+      element("p","歷史時段資料。最後一筆精確時間及行情傳輸延遲 UNKNOWN。"),href);
+    for(const r of n.rows) historical.append(element("p",r[0]+" "+r[1]+" · 開 "+r[2]+" · 高 "+r[3]+
+      " · 低 "+r[4]+" · 最後 "+r[5]+" · 量 "+r[8]+" 口"));
+  } else {
+    historical.append(element("summary","夜盤資料 · UNVERIFIED"),
+      element("p","此版本缺少可核對的交易日或盤別證據。"));
+  }
   pane.after(historical);
 
   const days=element("details");

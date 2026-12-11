@@ -216,7 +216,7 @@
       const item=element("li");
       const dateLabel=event.taipei?time(event.taipei):event.source_date+" · 時間未提供";
       const type={OBSERVED_SESSION:"封存交易日",OFFICIAL_DATE:"官方確認日期",OFFICIAL_TIME:"官方確認時間",
-        UNVERIFIED:"官方網頁文字，缺原件",TENTATIVE:"暫定"}[event.date_status];
+        UNVERIFIED:"日期或時間未經原件核實",TENTATIVE:"暫定"}[event.date_status];
       if(event.source_restricted)item.append(element("div","來源限制 · 失敗回應只證明存取狀態","unknown"));
       item.append(element("strong",dateLabel+" · "+event.title),element("div",type+" · "+event.timezone+
         " · 公布／更新 "+(event.published_at?time(event.published_at):"未提供")+
